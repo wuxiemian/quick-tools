@@ -1,0 +1,29 @@
+[package]
+name = "quicktools-shell"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Packaged Windows 11 Explorer context-menu extension for QuickTools"
+
+[lib]
+name = "QuickToolsShell"
+crate-type = ["cdylib"]
+
+[dependencies]
+quicktools-core = { path = "../core" }
+windows-core = "0.62"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_GdiPlus",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Ole",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }

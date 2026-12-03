@@ -1,0 +1,76 @@
+name: Build MSIX
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Check Rust toolchain
+        shell: pwsh
+        run: |
+          cargo --version
+          rustc --version
+
+      - name: Cache Cargo
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Test
+        shell: pwsh
+        run: cargo test --workspace --locked
+
+      - name: Build and package
+        shell: pwsh
+        run: .\packaging\build.ps1
+
+      - name: Show checksums
+        shell: pwsh
+        run: Get-Content packaging/out/SHA256SUMS.txt | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v7
+        with:
+          name: QuickTools-installer
+          path: |
+            packaging/out/*_installer.zip
+            packaging/out/*.msix
+            packaging/out/SHA256SUMS.txt
+            packaging/certs/QuickTools.cer
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v3
+        with:
+          generate_release_notes: true
+          files: |
+            packaging/out/*_installer.zip
+            packaging/out/*.msix
+            packaging/out/SHA256SUMS.txt
+            packaging/certs/QuickTools.cer

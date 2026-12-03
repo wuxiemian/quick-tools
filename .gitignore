@@ -1,0 +1,9 @@
+/target/
+/packaging/layout/
+/packaging/certs/
+/packaging/out/
+*.msix
+*.msixbundle
+*.pdb
+.vs/
+.idea/

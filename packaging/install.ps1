@@ -1,0 +1,258 @@
+﻿param(
+    [string]$PackagePath,
+    [switch]$RestartExplorer
+)
+
+$ErrorActionPreference = "Stop"
+$scriptDir = $PSScriptRoot
+$configDir = Join-Path $env:LOCALAPPDATA "QuickTools"
+$configPath = Join-Path $configDir "commands.json"
+$certificateStatePath = Join-Path $configDir "certificate.txt"
+$preferenceRoot = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\ContextMenu\Preferences\extensions"
+
+$certificateHelper = Join-Path $scriptDir "certificate.ps1"
+if (-not (Test-Path $certificateHelper)) {
+    throw "缺少证书辅助脚本：$certificateHelper"
+}
+. $certificateHelper
+
+function Find-QuickToolsPackage {
+    param([string]$Path)
+
+    if ($Path) {
+        if (-not (Test-Path $Path)) {
+            throw "MSIX 不存在：$Path"
+        }
+        return (Resolve-Path $Path).Path
+    }
+
+    $candidates = @()
+    $candidates += Get-ChildItem $scriptDir -Filter "QuickTools_*.msix" -File -ErrorAction SilentlyContinue
+    $outDir = Join-Path $scriptDir "out"
+    if (Test-Path $outDir) {
+        $candidates += Get-ChildItem $outDir -Filter "QuickTools_*.msix" -File -ErrorAction SilentlyContinue
+    }
+    $candidate = $candidates |
+        Sort-Object LastWriteTime -Descending |
+        Select-Object -First 1
+    if (-not $candidate) {
+        throw "未找到 QuickTools MSIX。请解压安装包后运行本脚本，或先运行 .\packaging\build.ps1。"
+    }
+    $candidate.FullName
+}
+
+$PackagePath = Find-QuickToolsPackage $PackagePath
+Unblock-File -Path $PackagePath -ErrorAction SilentlyContinue
+
+# 只从 MSIX 签名中读取并校验发布证书，不依赖用户手动导入 .cer。
+$certificate = Get-QuickToolsSignerCertificate -PackagePath $PackagePath
+
+# installer ZIP 必须带有与签名一致的公钥证书。这能拦截 MSIX 被单独替换或包内
+# 文件不匹配的情况；整套 ZIP 被替换仍需依赖官方下载渠道。
+$bundledCertificatePath = Join-Path $scriptDir "QuickTools.cer"
+if (-not (Test-Path $bundledCertificatePath)) {
+    $bundledCertificatePath = Join-Path $scriptDir "certs\QuickTools.cer"
+}
+if (-not (Test-Path $bundledCertificatePath)) {
+    throw "安装包缺少 QuickTools.cer，无法校验 MSIX 发布证书。请使用官方 installer ZIP，或先运行 packaging\build.ps1。"
+}
+$bundledCertificate = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($bundledCertificatePath)
+if ($bundledCertificate.Thumbprint -ne $certificate.Thumbprint) {
+    throw "MSIX 的签名证书与安装包内的 QuickTools.cer 不一致，已停止安装。"
+}
+
+Write-Host "发布证书：$($certificate.Subject)"
+Write-Host "指纹：$($certificate.Thumbprint)"
+
+$tempCertificate = Join-Path ([System.IO.Path]::GetTempPath()) "QuickTools-$($certificate.Thumbprint).cer"
+Export-Certificate -Cert $certificate -FilePath $tempCertificate -Force | Out-Null
+
+$certOpsPath = Join-Path $scriptDir "cert-ops.ps1"
+if (-not (Test-Path $certOpsPath)) {
+    throw "缺少证书操作脚本：$certOpsPath"
+}
+
+try {
+    $machineThumbprints = @(Get-ChildItem "Cert:\LocalMachine\TrustedPeople" -ErrorAction SilentlyContinue |
+        Where-Object { $_.Subject -eq $script:QuickToolsPublisherSubject } |
+        ForEach-Object { $_.Thumbprint } |
+        Sort-Object -Unique)
+    $oldMachineThumbprints = @($machineThumbprints |
+        Where-Object { $_ -ne $certificate.Thumbprint })
+    $needsMachineTrust = $machineThumbprints -notcontains $certificate.Thumbprint
+
+    if ($needsMachineTrust -or $oldMachineThumbprints.Count -gt 0) {
+        if ($needsMachineTrust -and $oldMachineThumbprints.Count -gt 0) {
+            Write-Host "正在请求管理员权限（UAC）：信任当前证书并清理旧证书..."
+        }
+        elseif ($needsMachineTrust) {
+            Write-Host "AppX 安装需要把发布证书加入本机 TrustedPeople，正在请求管理员权限（UAC）..."
+        }
+        else {
+            Write-Host "正在请求管理员权限（UAC）清理旧发布证书..."
+        }
+
+        $addCertificatePath = if ($needsMachineTrust) { $tempCertificate } else { "" }
+        $operation = Invoke-QuickToolsCertificateOperation `
+            -CertOpsPath $certOpsPath `
+            -AddCertificate $addCertificatePath `
+            -RemoveThumbprints $oldMachineThumbprints
+
+        if (-not $operation.Ok) {
+            throw "证书库操作未完成。"
+        }
+        if (@($operation.Errors).Count -gt 0) {
+            Write-Warning ("部分旧证书未能清理：`n" + (@($operation.Errors) -join "`n"))
+        }
+        else {
+            Write-Host "本机 TrustedPeople 已更新。"
+        }
+    }
+    else {
+        Write-Host "发布证书已在本机 TrustedPeople 中，且没有旧证书需要清理。"
+    }
+
+    $machineTrusted = Get-ChildItem "Cert:\LocalMachine\TrustedPeople" -ErrorAction SilentlyContinue |
+        Where-Object { $_.Thumbprint -eq $certificate.Thumbprint } |
+        Select-Object -First 1
+    if (-not $machineTrusted) {
+        throw "证书未出现在本机 TrustedPeople，安装中止。"
+    }
+
+    # 在安装前记录当前证书和仍残留的旧证书，这样即使安装失败，卸载脚本也能追踪。
+    try {
+        $tracked = @($certificate.Thumbprint)
+        $tracked += @(Get-ChildItem "Cert:\LocalMachine\TrustedPeople" -ErrorAction SilentlyContinue |
+            Where-Object { $_.Subject -eq $script:QuickToolsPublisherSubject } |
+            ForEach-Object { $_.Thumbprint })
+        Write-QuickToolsCertificateState -Path $certificateStatePath -Thumbprints $tracked
+    }
+    catch {
+        Write-Warning "未能记录证书状态：$($_.Exception.Message)"
+    }
+
+    Write-Host "安装 MSIX：$PackagePath"
+    try {
+        $existing = @(Get-AppxPackage -Name "Wumian.QuickTools")
+        if ($existing.Count -gt 0) {
+            try {
+                Add-AppxPackage -Path $PackagePath -ForceApplicationShutdown -ForceUpdateFromAnyVersion
+            }
+            catch {
+                # 同一版本号但内容不同的本地重打包会被 Windows 拒绝
+                # （0x80073CFB）。此时先移除旧包再安装；用户配置在包外，不受影响。
+                if ($_.Exception.Message -notmatch "80073CFB|相同的标识|same identity") {
+                    throw
+                }
+                Write-Host "检测到同一版本的旧包内容不同，先移除旧包再安装..." -ForegroundColor Yellow
+                foreach ($installed in $existing) {
+                    Remove-AppxPackage -Package $installed.PackageFullName
+                }
+                Add-AppxPackage -Path $PackagePath -ForceApplicationShutdown
+            }
+        }
+        else {
+            Add-AppxPackage -Path $PackagePath
+        }
+    }
+    catch {
+        $message = $_.Exception.Message
+        Write-Host ""
+        Write-Host "安装失败：$message" -ForegroundColor Red
+        Write-Host "请根据上面的错误处理；如果与证书有关，请允许 UAC 提示后重新运行本脚本。" -ForegroundColor Yellow
+        throw
+    }
+
+    $packages = @(Get-AppxPackage -Name "Wumian.QuickTools")
+    if ($packages.Count -eq 0) {
+        throw "安装后未能找到 Wumian.QuickTools 包。"
+    }
+    $package = $packages[0]
+
+    # 旧版本还会把证书导入当前用户 TrustedPeople。AppX 部署只检查本机证书库，
+    # 因此这里清理掉当前用户里的 QuickTools 证书，减少不必要的信任面。
+    try {
+        $userCleanup = Remove-QuickToolsCurrentUserCertificates -Thumbprints @($certificate.Thumbprint)
+        if (@($userCleanup.Errors).Count -gt 0) {
+            Write-Warning ("未能清理当前用户 TrustedPeople：`n" + (@($userCleanup.Errors) -join "`n"))
+        }
+        elseif (@($userCleanup.Removed).Count -gt 0) {
+            Write-Host "已清理当前用户 TrustedPeople 中的旧发布证书。"
+        }
+    }
+    catch {
+        Write-Warning "清理当前用户 TrustedPeople 时出错：$($_.Exception.Message)"
+    }
+
+    try {
+        $remaining = @(Get-QuickToolsCertificateThumbprints)
+        $remaining += $certificate.Thumbprint
+        Write-QuickToolsCertificateState -Path $certificateStatePath -Thumbprints $remaining
+    }
+    catch {
+        Write-Warning "未能更新证书状态：$($_.Exception.Message)"
+    }
+
+    New-Item -ItemType Directory -Force -Path $configDir | Out-Null
+    if (-not (Test-Path $configPath)) {
+        $defaultConfig = Join-Path $package.InstallLocation "default-commands.json"
+        if (-not (Test-Path $defaultConfig)) {
+            $defaultConfig = Join-Path $scriptDir "default-commands.json"
+        }
+        if (Test-Path $defaultConfig) {
+            Copy-Item $defaultConfig $configPath
+            Write-Host "已写入默认命令配置：$configPath"
+        }
+        else {
+            Write-Warning "未找到默认命令配置，首次打开菜单时会自动生成。"
+        }
+    }
+    else {
+        Write-Host "保留现有命令配置：$configPath"
+    }
+
+    $manualSource = Join-Path $package.InstallLocation "docs\commands.md"
+    if (Test-Path $manualSource) {
+        $manualPath = Join-Path $configDir "commands.md"
+        try {
+            Copy-Item $manualSource $manualPath -Force
+            Write-Host "命令手册：$manualPath"
+        }
+        catch {
+            Write-Warning "未能复制命令手册：$($_.Exception.Message)"
+        }
+    }
+
+    # Windows 11 25H2/26H2 默认把包扩展收进“应用扩展”。本包只有一个顶层命令，
+    # 因此把逐扩展偏好设为显示在主菜单；仅在键不存在时写入，尊重用户之后的选择。
+    $key = Join-Path $preferenceRoot $package.PackageFamilyName
+    if (Test-Path $key) {
+        Write-Host "保留现有主菜单显示设置：$($package.PackageFamilyName)"
+    }
+    else {
+        New-Item -Path $key -Force | Out-Null
+        New-ItemProperty -Path $key -Name Enabled -PropertyType DWord -Value 1 -Force | Out-Null
+        Write-Host "已启用主菜单显示：$($package.PackageFamilyName)"
+    }
+
+    Write-Host ""
+    Write-Host "安装完成："
+    $packages | Select-Object Name, Version, PackageFullName, InstallLocation | Format-List
+
+    if ($RestartExplorer) {
+        Write-Host "正在重启资源管理器..."
+        Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue
+    }
+    else {
+        Write-Host "首次安装、新增包或更新清单后，需要重启资源管理器（或重新登录）才能加载新的右键菜单。" -ForegroundColor Yellow
+        Write-Host "也可以重新运行安装脚本并添加 -RestartExplorer 自动重启。" -ForegroundColor Yellow
+    }
+
+    Write-Host ""
+    Write-Host "在资源管理器中右键文件夹或文件夹空白处，打开一级「快捷工具」，其中第一项为「新建文件夹」。"
+    Write-Host "如菜单仍出现在「应用扩展」中，可在「设置 > 个性化 > 上下文菜单」中把 QuickTools 切到主菜单。"
+    Write-Host "命令配置可在菜单打开前随时修改：$configPath"
+}
+finally {
+    Remove-Item $tempCertificate -Force -ErrorAction SilentlyContinue
+}

@@ -1,0 +1,119 @@
+{
+  "configVersion": 2,
+  "menuTitle": "快捷工具",
+  "commands": [
+    {
+      "id": "new-folder",
+      "title": "新建文件夹",
+      "icon": "shell32.dll,3",
+      "scopes": ["directory", "background", "drive"],
+      "action": {
+        "type": "script",
+        "mode": "inline",
+        "timeoutMs": 2000,
+        "errorUi": "log",
+        "source": [
+          "let dir = fs.newFolder(\"新建文件夹\");",
+          "ui.beginRename(dir);"
+        ]
+      },
+      "order": 0
+    },
+    {
+      "id": "terminal-admin",
+      "title": "在终端(管理员)中打开",
+      "icon": "wt.exe",
+      "scopes": ["directory", "background", "drive"],
+      "action": {
+        "type": "run",
+        "executable": "wt.exe",
+        "arguments": ["-d", "{path}"],
+        "elevated": true
+      },
+      "order": 10
+    },
+    {
+      "id": "pwsh-open",
+      "title": "使用 pwsh 打开",
+      "icon": "pwsh.exe",
+      "scopes": ["file"],
+      "extensions": ["ps1"],
+      "action": {
+        "type": "run",
+        "executable": "pwsh.exe",
+        "arguments": ["-NoLogo", "-NoExit", "-ExecutionPolicy", "Bypass", "-File", "{file}"],
+        "elevated": false
+      },
+      "order": 20
+    },
+    {
+      "id": "pwsh-admin",
+      "title": "使用 pwsh (管理员) 打开",
+      "icon": "pwsh.exe",
+      "scopes": ["file"],
+      "extensions": ["ps1"],
+      "action": {
+        "type": "run",
+        "executable": "pwsh.exe",
+        "arguments": ["-NoLogo", "-NoExit", "-ExecutionPolicy", "Bypass", "-File", "{file}"],
+        "elevated": true
+      },
+      "order": 25
+    },
+    {
+      "id": "copy-path",
+      "title": "复制路径(正斜杠)",
+      "icon": "shell32.dll,134",
+      "scopes": ["file", "directory", "drive", "background", "multiple"],
+      "action": {
+        "type": "script",
+        "mode": "inline",
+        "timeoutMs": 2000,
+        "errorUi": "log",
+        "source": [
+          "let paths = system.selected;",
+          "if paths.is_empty() && system.hasBaseDir { paths = [system.baseDir]; }",
+          "if paths.is_empty() { throw \"无法确定要复制的路径\"; }",
+          "let text = \"\";",
+          "for path in paths {",
+          "    if text != \"\" { text += \"\\n\"; }",
+          "    text += path.slash;",
+          "}",
+          "ui.copy(text);"
+        ]
+      },
+      "order": 30
+    },
+    {
+      "id": "wetype-transfer",
+      "title": "使用微信输入法隔空传送",
+      "scopes": ["file", "directory", "multiple"],
+      "action": {
+        "type": "script",
+        "mode": "inline",
+        "timeoutMs": 10000,
+        "errorUi": "log",
+        "source": [
+          "if system.selected.is_empty() { throw \"没有选中文件\"; }",
+          "for path in system.selected {",
+          "    proc.shellVerb(\"WeTypeFileTransfer\", path);",
+          "}"
+        ]
+      },
+      "order": 35
+    },
+    {
+      "id": "claude",
+      "title": "在此处打开 Claude",
+      "icon": "claude.exe",
+      "scopes": ["directory", "background", "drive"],
+      "action": {
+        "type": "run",
+        "executable": "wt.exe",
+        "arguments": ["-d", "{path}", "powershell.exe", "-NoExit", "-Command", "claude"],
+        "elevated": false
+      },
+      "order": 40
+    }
+  ]
+}

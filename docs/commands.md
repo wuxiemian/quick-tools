@@ -1,0 +1,978 @@
+# QuickTools 配置与脚本手册
+
+本文档说明 `commands.json` 的完整结构、内置脚本对象、Rhai 语法和常用案例。配置文件每次打开右键菜单时重新读取；保存后不需要重启资源管理器。
+
+> 提示：修改 `commands.json` 等同于允许 QuickTools 执行其中的程序或脚本。请只修改自己的用户目录下的配置。
+
+---
+
+## 1. 配置文件
+
+位置：
+
+```
+%LOCALAPPDATA%\QuickTools\commands.json
+```
+
+脚本文件可以放在同一目录（推荐 `%LOCALAPPDATA%\QuickTools\scripts\`），在 `action.file` 中填写相对于配置文件的路径。
+
+### 1.1 顶层结构
+
+```json
+{
+  "configVersion": 2,
+  "menuTitle": "快捷工具",
+  "commands": []
+}
+```
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `configVersion` | 数字 | 必填。当前为 `2`。 |
+| `menuTitle` | 字符串 | “快捷工具”子菜单的标题；缺省为 `快捷工具`。 |
+| `commands` | 数组 | 子菜单命令，按 `order` 升序排列。 |
+
+### 1.2 命令通用字段
+
+每条命令：
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `id` | 字符串 | 是 | 唯一标识；重复时后一条覆盖前一条并记录警告。 |
+| `title` | 字符串 | 是 | 菜单显示文字。 |
+| `icon` | 字符串 | 否 | 可执行文件名、绝对路径或 `dll,索引`（如 `shell32.dll,3`）。为空时显示 QuickTools 图标。 |
+| `scopes` | 字符串数组 | 否 | `directory`、`background`、`drive`、`file`、`multiple`；缺省为前三个。 |
+| `extensions` | 字符串/字符串数组 | 否 | 扩展名过滤，如 `"ps1"` 或 `["ps1", ".psm1"]`（大小写、前导点不敏感）。需要 `scopes` 包含 `file`；只对单个文件生效，多选时隐藏。 |
+| `order` | 数字 | 否 | 越小越靠前，缺省 `100`。 |
+| `action` | 对象/字符串 | 是 | 动作定义，见下文。 |
+
+### 1.3 动作类型
+
+#### `run`：启动程序
+
+```json
+{
+  "id": "vscode",
+  "title": "用 VS Code 打开",
+  "icon": "Code.exe",
+  "scopes": ["directory", "background", "drive"],
+  "order": 20,
+  "action": {
+    "type": "run",
+    "executable": "Code.exe",
+    "arguments": ["{path}"],
+    "elevated": false
+  }
+}
+```
+
+| 字段 | 说明 |
+| --- | --- |
+| `executable` | 程序名（按 PATH/App Paths 查找）或绝对路径。 |
+| `arguments` | 参数数组。支持 `{path}`（当前目录）、`{name}`（当前目录名）、`{parent}`（当前目录的上级）、`{file}`（选中项完整路径）、`{fileName}`（选中项名称）占位符。 |
+| `elevated` | `true` 时通过 `runas` 启动（UAC），菜单图标会自动合成盾牌。 |
+
+#### `script`：执行 Rhai 脚本
+
+```json
+{
+  "id": "new-git-project",
+  "title": "新建 Git 项目",
+  "icon": "git.exe",
+  "scopes": ["directory", "background", "drive"],
+  "order": 30,
+  "action": {
+    "type": "script",
+    "mode": "inline",
+    "timeoutMs": 2000,
+    "errorUi": "log",
+    "source": [
+      "let dir = fs.newFolder(\"MyProject\");",
+      "proc.run(\"git\", [\"init\"], #{ cwd: dir });",
+      "ui.beginRename(dir);"
+    ]
+  }
+}
+```
+
+| 字段 | 必填 | 说明 |
+| --- | --- | --- |
+| `source` | 二选一 | 脚本源码。可以是字符串，或字符串数组（每项一行，自动用换行拼接）。 |
+| `file` | 二选一 | 脚本文件路径；相对路径按 `commands.json` 所在目录解析。 |
+| `mode` | 否 | `inline`（默认）或 `background`。 |
+| `timeoutMs` | 否 | 墙钟超时。`inline` 默认 2000，最大 10000；`background` 默认 60000，最大 600000。`background` 设为 `0` 表示不限制墙钟时间（Rhai 操作数上限仍然有效）。等待用户关闭 `ui.alert` / `ui.confirm` / `ui.input` 对话框的时间不计入超时。 |
+| `errorUi` | 否 | `log`（默认）只写日志；`dialog` 额外弹出错误对话框。 |
+
+`source` 和 `file` 同时存在时优先使用 `source`，并记录警告。脚本在加载配置时读取，因此修改脚本文件后，下次打开菜单生效。
+
+> 文件夹创建不是独立动作类型。需要“新建文件夹并进入重命名”时，在 `script` 中组合
+> `fs.newFolder` 和 `ui.beginRename`：
+>
+> ```json
+> {
+>   "type": "script",
+>   "mode": "inline",
+>   "source": ["let dir = fs.newFolder(\"新建文件夹\");", "ui.beginRename(dir);"]
+> }
+> ```
+>
+> `fs.newFolder` 返回新目录路径，重名时自动使用 `名称 (2)`、`(3)`…；`ui.beginRename`
+> 要求 `inline` 模式。这样创建、重命名和后续操作（例如 `git init`）可以自由组合，
+> 不需要为某一种业务流程固化成独立动作类型。
+
+---
+
+## 2. 运行模式
+
+### `inline`（默认）
+
+脚本在 Explorer 的菜单线程同步执行：
+
+- 可以调用 `ui.beginRename`；
+- 可以复用当前 Explorer 视图；
+- 必须快速结束；默认 2 秒超时（等待 `ui.alert` / `ui.confirm` / `ui.input` 的时间不计入）；
+- `proc.runSync`、`ui.alert`、`ui.confirm`、`ui.input` 会阻塞菜单线程，不建议在这里做耗时工作；
+- 推荐模式：创建文件夹、写小文件、启动异步进程、进入重命名。
+
+### `background`
+
+脚本在后台线程执行：
+
+- 适合 `proc.runSync`、构建、下载、`git clone` 等耗时任务；
+- **不能**调用 `ui.beginRename`（没有可用的 Explorer 视图）；
+- 可以调用 `ui.select`、`ui.notify`、`ui.input` 等；
+- 超时默认 60 秒，可设置到 600 秒，或设为 0 不限制墙钟时间。
+
+---
+
+## 3. Rhai 语法速览
+
+QuickTools 内嵌 [Rhai](https://rhai.rs/) 脚本引擎。它语法接近 JavaScript/Rust，无需编译。
+
+```rhai
+// 变量
+let name = "Demo";
+let count = 3;
+
+// 条件
+if count > 2 {
+    system.log("count 很大");
+} else {
+    system.log("count 很小");
+}
+
+// 数组和对象（map）
+let items = ["a", "b"];
+let options = #{ cwd: system.baseDir, hidden: true };
+
+// 循环
+for item in items {
+    system.log(item);
+}
+
+// 函数
+fn greet(who) {
+    return "你好，" + who;
+}
+system.log(greet("QuickTools"));
+
+// 字符串插值（反引号）
+system.log(`当前目录：${system.baseDir}`);
+
+// 错误处理
+try {
+    fs.removeDirAll("build");
+} catch (err) {
+    ui.alert("清理失败：" + err);
+}
+
+// 主动抛错
+if !proc.hasProgram("git") {
+    throw "未找到 git";
+}
+```
+
+常用规则：
+
+- 语句结尾分号可选，但建议保留；
+- 字符串用双引号，多行文本可用反引号；
+- `#{ key: value }` 是对象/映射，用 `map.key` 或 `map["key"]` 访问；
+- 数组用 `[ ... ]`，下标从 0 开始；
+- `==`、`!=`、`<`、`>` 比较，`&&`、`||` 组合条件；
+- 顶层脚本从上到下执行；也可以定义函数后调用；
+- 脚本返回值会被忽略。
+
+---
+
+## 4. 内置对象
+
+脚本作用域中预置四个对象：
+
+| 对象 | 用途 |
+| --- | --- |
+| `system` | 当前目录、选中项、环境变量、日志、版本等上下文 |
+| `fs` | 文件与目录操作 |
+| `proc` | 启动程序、同步/异步进程、提权、打开文件 |
+| `ui` | Explorer 集成、剪贴板、提示框、输入框、刷新 |
+
+另外，`fs`/`ui`/`proc` 返回的路径是 `Path` 类型，可直接继续调用 `.join()`、`.name` 等。
+
+---
+
+### 4.1 `system`
+
+#### 属性
+
+| 名称 | 类型 | 说明 |
+| --- | --- | --- |
+| `baseDir` | Path | 当前命令的基础目录；无可用目录时为空 Path，用 `hasBaseDir` 判断。 |
+| `hasBaseDir` | bool | 是否有基础目录。 |
+| `selected` | Path[] | 右键选中的文件/文件夹路径列表。 |
+| `scope` | string | `directory`、`background`、`drive`、`file`、`multiple`。 |
+| `mode` | string | 当前脚本模式：`inline` 或 `background`。 |
+| `dryRun` | bool | 是否 dry-run。 |
+| `origin` | string | 脚本来源（内联描述或文件路径）。 |
+| `version` | string | QuickTools 版本。 |
+| `configDir` | Path | `commands.json` 所在目录。 |
+| `localAppData` | Path | `%LOCALAPPDATA%`。 |
+| `homeDir` | Path | 当前用户主目录。 |
+| `tempDir` | Path | 系统临时目录。 |
+
+#### 方法
+
+| 方法 | 返回 | 说明 |
+| --- | --- | --- |
+| `env(name)` | string | 读取环境变量；不存在时返回空字符串。 |
+| `envOr(name, fallback)` | string | 读取环境变量；不存在时返回 `fallback`。 |
+| `log(message)` | () | 写入 `%LOCALAPPDATA%\QuickTools\logs\shell.log`。 |
+| `uuid()` | string | 生成 GUID。 |
+| `timestamp()` | i64 | 当前 Unix 毫秒时间戳。 |
+| `expand(text)` | string | 展开 `%VAR%` 形式的环境变量。 |
+| `folder(name)` | Path | 获取 Windows 已知文件夹，会遵循 OneDrive 等重定向。名称大小写不敏感。 |
+
+`folder` 支持的名称：`desktop`、`downloads`、`documents`、`pictures`、`music`、`videos`、
+`startup`、`startMenu`、`programFiles`、`programFilesX86`、`programData`、`public`、
+`profile`、`localAppData`、`roamingAppData`。传入未知名称会报错。
+
+示例：
+
+```rhai
+system.log("scope=" + system.scope);
+let profile = system.env("USERPROFILE");
+let editor = system.envOr("EDITOR", "notepad.exe");
+let folder = system.baseDir.join("output");
+let downloads = system.folder("downloads");
+let backup = downloads.join("backup");
+```
+
+---
+
+### 4.2 `fs`
+
+所有相对路径都相对于 `system.baseDir`；绝对路径不受限制。写入类操作在 dry-run 下只记录日志，不真正修改磁盘。
+
+#### 路径与目录
+
+| 方法 | 返回 | 说明 |
+| --- | --- | --- |
+| `newFolder(name)` | Path | 在 `baseDir` 下创建文件夹；默认自动避免重名。 |
+| `newFolder(name, options)` | Path | 同上。`options`：`parent`（Path/string）、`unique`（bool，默认 true）。 |
+| `mkdir(path)` | Path | 递归创建目录（等同 `create_dir_all`）。 |
+| `list(path)` | Path[] | 列出直接子项，按名称排序；最多 10000 项。 |
+| `fileName(path)` | string | 文件名（含扩展名）。 |
+| `parent(path)` | Path | 上级目录。 |
+| `absolute(path)` | Path | 将相对路径解析为基于 `baseDir` 的路径。 |
+| `exists(path)` | bool | 路径是否存在。 |
+| `isFile(path)` | bool | 是否是文件。 |
+| `isDir(path)` | bool | 是否是目录。 |
+| `size(path)` | i64 | 文件大小（字节）。 |
+| `stat(path)` | map | 读取文件/目录元数据，字段见下表。 |
+
+`stat` 返回的 map：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `size` | i64 | 字节数；目录通常为 0。 |
+| `createdMs` / `modifiedMs` / `accessedMs` | i64 | Unix 毫秒时间戳；不可用时为 0。 |
+| `isDir` / `isFile` | bool | 类型判断。 |
+| `isSymlink` | bool | 是否是符号链接（不会跟随链接读取目标属性）。 |
+| `readonly` / `hidden` | bool | Windows 只读/隐藏属性。 |
+| `attributes` | i64 | 原始 `FILE_ATTRIBUTE_*` 位掩码。 |
+
+```rhai
+let info = fs.stat("large.bin");
+if info.size > 100 * 1024 * 1024 {
+    ui.alert("文件超过 100 MiB");
+}
+system.log("修改时间：" + info.modifiedMs);
+```
+
+#### 文件读写
+
+| 方法 | 返回 | 说明 |
+| --- | --- | --- |
+| `newFile(name)` | Path | 在 `baseDir` 下创建空文件。 |
+| `newFile(name, content)` | Path | 创建文件并写入 UTF-8 内容；默认不覆盖已有文件。 |
+| `newFile(name, content, options)` | Path | `options`：`parent`、`overwrite`（默认 false）。 |
+| `newFile(name, options)` | Path | 创建空文件，可指定 `parent`/`overwrite`。 |
+| `readText(path)` | string | 按 UTF-8 读取文本，最大 8 MiB。 |
+| `writeText(path, text)` | Path | 写入文本（覆盖），自动创建父目录，最大 8 MiB。 |
+| `appendText(path, text)` | Path | 追加文本，自动创建父目录。 |
+
+#### 复制、移动、删除、回收
+
+| 方法 | 返回 | 说明 |
+| --- | --- | --- |
+| `copy(from, to)` | Path | 复制单个文件（源必须是文件）。 |
+| `copyDir(from, to)` | Path | 递归复制目录。 |
+| `move(from, to)` | Path | 移动文件或目录；跨卷时自动退化为复制 + 删除源。 |
+| `removeFile(path)` | () | 删除文件。 |
+| `removeDir(path)` | () | 删除空目录。 |
+| `removeDirAll(path)` | () | 递归删除目录及其内容。**请谨慎使用。** |
+| `recycle(paths)` | () | 移入回收站。`paths` 可以是单个路径或 Path[]，相对路径基于 `baseDir`。 |
+
+`recycle` 通过 Windows Shell 执行，支持文件和目录；dry-run 下只记录日志。回收站不可用、
+文件过大或位于不支持回收站的位置时，Windows 可能提示是否永久删除；需要无条件永久删除时
+使用 `removeFile` / `removeDirAll`。等待该确认的时间不计入脚本超时。
+
+示例：创建一个项目骨架
+
+```rhai
+let dir = fs.newFolder("MyProject");
+fs.mkdir(dir.join("src"));
+fs.writeText(dir.join("README.md"), "# MyProject\n");
+fs.writeText(dir.join("src").join("main.rs"), "fn main() {}\n");
+```
+
+#### `Path` 类型
+
+| 属性/方法 | 类型 | 说明 |
+| --- | --- | --- |
+| `.path` / `.to_string()` | string | 完整路径（Windows 反斜杠形式）。 |
+| `.slash` | string | 完整路径，所有反斜杠替换为正斜杠，如 `D:/a/1.txt`。 |
+| `.name` | string | 文件名（含扩展名）。 |
+| `.stem` | string | 不含扩展名的文件名。 |
+| `.parent` | Path | 上级目录。 |
+| `.exists` | bool | 是否存在。 |
+| `.isFile` / `.isDir` | bool | 类型判断。 |
+| `.isAbsolute` | bool | 是否绝对路径。 |
+| `.join(segment)` | Path | 拼接路径。 |
+| `.withExtension(ext)` | Path | 替换扩展名（`"md"` 或 `".md"` 均可）。 |
+
+```rhai
+let readme = fs.absolute("docs/README.md");
+system.log(readme.name);          // README.md
+system.log(readme.stem);          // README
+system.log(readme.parent.name);   // docs
+```
+
+---
+
+### 4.3 `proc`
+
+#### 查询程序
+
+| 方法 | 返回 | 说明 |
+| --- | --- | --- |
+| `hasProgram(program)` | bool | 是否能通过 PATH 或 App Paths 找到程序。 |
+| `which(program)` | string | 返回完整路径（PATH/App Paths）；找不到时为空字符串。 |
+
+#### 启动进程
+
+`run` 是**异步**的：立即返回 `Process` 句柄，不等待程序结束。适合在 inline 脚本中启动程序。
+
+```rhai
+proc.run("notepad.exe", ["file.txt"]);
+```
+
+`run` 的重载：
+
+```rhai
+proc.run(program)
+proc.run(program, args)          // args 是数组
+proc.run(program, options)       // options 是 map
+proc.run(program, args, options)
+```
+
+`options` 字段：
+
+| 字段 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `cwd` | Path/string | `system.baseDir` | 工作目录。 |
+| `hidden` | bool | true | 使用 `CREATE_NO_WINDOW`，不显示控制台窗口。 |
+| `newConsole` | bool | false | 使用 `CREATE_NEW_CONSOLE` 打开新控制台。 |
+| `env` | map | 无 | 追加/覆盖环境变量，例如 `#{ FOO: "bar" }`。 |
+
+`Process` 句柄：
+
+| 属性/方法 | 返回 | 说明 |
+| --- | --- | --- |
+| `.id` | i64 | 进程 ID。 |
+| `.stdout` / `.stderr` | string | 目前捕获到的输出（UTF-8，失败时按 OEM 代码页解码）。 |
+| `.exitCode` | i64 | 退出码；运行中为 `-1`。 |
+| `.isRunning` | bool | 是否仍在运行。 |
+| `.wait()` | map | 无限等待，返回结果 map。 |
+| `.wait(timeoutMs)` | map | 最多等待指定毫秒；`0` 表示无限。 |
+| `.waitFor(timeoutMs)` | bool | 最多等待指定毫秒，返回是否已退出。 |
+| `.kill()` | () | 终止进程。 |
+
+结果 map 字段：`exited`、`code`、`timedOut`、`stdout`、`stderr`。
+
+```rhai
+let p = proc.run("cmd.exe", ["/C", "ping", "127.0.0.1", "-n", "2"]);
+let result = p.wait(5000);
+if result.timedOut {
+    p.kill();
+    ui.alert("命令超时");
+}
+```
+
+`runSync` 同步执行并等待，返回同样的结果 map：
+
+```rhai
+let result = proc.runSync("git", ["status", "--short"], #{
+    cwd: system.baseDir,
+    timeoutMs: 20000
+});
+if result.code != 0 {
+    throw "git status 失败：" + result.stderr;
+}
+system.log(result.stdout);
+```
+
+`runSync` 的重载与 `run` 相同；`options` 额外支持：
+
+| 字段 | 默认 | 说明 |
+| --- | --- | --- |
+| `timeoutMs` | 30000 | 超时；`0` 表示无限。 |
+| `killOnTimeout` | true | 超时后是否终止子进程。 |
+
+**inline 模式不建议使用 `runSync`**：会阻塞菜单线程，且脚本默认只有 2 秒。请在 `background` 模式下使用。
+
+#### 以管理员身份启动
+
+```rhai
+proc.runElevated("wt.exe", ["-d", system.baseDir.path]);
+```
+
+`runElevated` 的重载与 `run` 相同，`options` 额外支持：
+
+| 字段 | 默认 | 说明 |
+| --- | --- | --- |
+| `wait` | false | 是否等待进程退出。 |
+| `timeoutMs` | 60000 | `wait: true` 时的等待上限；`0` 表示无限。 |
+
+返回 map：`{ started: true }`，等待时可能包含 `code`、`timedOut`。**提权进程无法捕获 stdout/stderr**（Windows 的 `runas` 限制）。
+
+#### 打开文件/文件夹/URL
+
+```rhai
+proc.open(system.baseDir.join("README.md"));
+proc.open("https://example.com");
+```
+
+使用系统默认程序打开，相当于资源管理器双击。异步，不等待。
+
+#### 调用其他应用的 Shell 动作
+
+```rhai
+proc.shellVerb("WeTypeFileTransfer", system.selected[0]);
+```
+
+调用文件或文件夹上已注册的 Shell 动词，也就是“显示更多选项”里由其他软件添加的菜单项。
+`verb` 是注册表里的动词名，例如微信输入法隔空传送的 `WeTypeFileTransfer`。
+找不到动词或执行失败时脚本会报错。多个文件可以对每个路径分别调用；微信输入法会把它们
+汇总到同一个隔空传送窗口。
+
+---
+
+### 4.4 `ui`
+
+| 方法 | 返回 | 说明 |
+| --- | --- | --- |
+| `beginRename(path)` | bool | 进入重命名。inline 专用。返回 `true` 表示复用当前 Explorer 视图，`false` 表示打开了文件夹窗口。 |
+| `select(path)` | bool | 在 Explorer 中选中目标；目标不在当前视图时打开其所在文件夹。`true` 表示复用了当前视图。 |
+| `copy(text)` | () | 写入文本到剪贴板。 |
+| `copyFiles(paths)` | () | 把文件/文件夹以文件列表形式写入剪贴板，之后可在 Explorer 中粘贴。`paths` 可以是单个路径或 Path[]。 |
+| `pasteText()` | string | 读取剪贴板文本；剪贴板没有文本时返回空字符串。 |
+| `pasteFiles()` | Path[] | 读取剪贴板中的文件列表；没有文件时返回空数组。 |
+| `notify(text)` | () | 弹出信息框（阻塞）。 |
+| `alert(text)` | () | 弹出警告框（阻塞）。 |
+| `error(text)` | () | 弹出错误框（阻塞）。 |
+| `confirm(text)` | bool | 是/否确认框；dry-run 下返回 `false`。 |
+| `input(prompt)` | string | 弹出输入框，返回输入内容；取消时返回空字符串。 |
+| `input(prompt, default)` | string | 同上，第二个参数是初始文本。 |
+| `input(prompt, options)` | string | 同上，`options` 见下表。 |
+| `inputResult(prompt)` | map | 返回 `#{ ok: bool, value: string, dryRun: bool }`，可区分“取消”和“输入了空字符串”。 |
+| `inputResult(prompt, default)` | map | 同上，第二个参数是初始文本。 |
+| `inputResult(prompt, options)` | map | 同上。 |
+| `refresh(path)` | () | 通知资源管理器刷新该路径。 |
+
+剪贴板说明：
+
+- `copyFiles` 写入的是 `CF_HDROP` 文件列表，不是文本；在 Explorer 中粘贴会复制文件。
+  它只表示“复制”，不表示“剪切”。
+- `copyFiles` 的相对路径基于 `system.baseDir` 解析；最多写入 10000 个路径，空列表会报错。
+- `pasteText` / `pasteFiles` 从系统剪贴板读取。读取不到对应格式时返回空字符串/空数组，不报错。
+- dry-run 下 `copyFiles` 不写剪贴板，`pasteText` / `pasteFiles` 返回空值，方便测试脚本。
+
+```rhai
+// 复制选中文件，之后可在 Explorer 中粘贴
+ui.copyFiles(system.selected);
+
+// 把剪贴板里的文件移动到当前目录
+for path in ui.pasteFiles() {
+    fs.move(path, system.baseDir.join(path.name));
+}
+
+// 使用剪贴板文本作为文件名
+let name = ui.pasteText();
+if name != "" {
+    fs.newFile(name, "created from clipboard");
+}
+```
+
+`input` / `inputResult` 的 `options`：
+
+| 字段 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `title` | string | `QuickTools` | 对话框标题。 |
+| `initial` | string | 空 | 初始文本，打开时会全选，直接输入即可替换。 |
+| `multiline` | bool | false | 多行输入，Enter 换行；点“确定”提交。 |
+| `password` | bool | false | 密码模式，内容显示为圆点。不能与 `multiline` 同时为 true。 |
+
+说明：
+
+- `default` 是 Rhai 的保留关键字，不能直接写成 map 键，所以初始文本字段名为 `initial`；也可以使用 `ui.input(prompt, "初始文本")`。
+- 输入框是模态阻塞的，inline 和 background 模式都可以使用；等待输入的时间不计入脚本超时。
+- 输入文本最多 32767 个 UTF-16 代码单元。
+- `password: true` 只影响显示，脚本拿到的仍是明文；dry-run 日志中会隐藏初始值。
+- 取消时 `input` 返回空字符串；如果需要区分取消和空输入，使用 `inputResult`，判断 `result.ok`。
+- dry-run 下不弹窗，`input` 直接返回 `initial`（没有则为空字符串），`inputResult` 返回 `ok: true`、`dryRun: true`。
+- 所有提示框、确认框和输入框使用自绘的 Windows 11 风格界面，跟随系统浅色/深色主题；
+  Enter 触发主按钮，Esc 触发次按钮（确认框为“否”），Tab 在输入框和按钮之间切换。
+- 多行输入会把初始文本中的 `\n` 或 `\r` 统一成 `\r\n` 显示，返回的文本也使用 `\r\n`。
+  这是 Windows EDIT 控件的换行要求，脚本比较文本时请注意。
+- 只有在自绘对话框无法创建时，提示框和确认框才会回退到系统 MessageBox。
+
+```rhai
+// 简单场景：取消视为空
+let name = ui.input("项目名称", #{ initial: "MyProject", title: "新建项目" });
+if name != "" {
+    let dir = fs.newFolder(name);
+    ui.beginRename(dir);
+}
+
+// 需要区分取消：
+let result = ui.inputResult("提交信息", #{ multiline: true, title: "Git 提交" });
+if !result.ok {
+    ui.notify("已取消提交");
+} else {
+    proc.runSync("git", ["commit", "-m", result.value], #{ cwd: system.baseDir });
+}
+```
+
+`ui.beginRename` 在 `background` 模式下会直接报错。需要后台任务结束后再命名时，可以：
+
+1. 用 `inline` 脚本先创建文件夹并 `beginRename`，然后用 `proc.run` 启动后台工作；或
+2. 用 `background` 完成工作后调用 `ui.select`，让用户自己重命名。
+
+dry-run 下所有 UI 操作只写日志：不弹窗、不打开窗口、不写剪贴板，剪贴板读取也返回空值。
+
+---
+
+## 5. 限制与安全
+
+| 项目 | 限制 |
+| --- | --- |
+| 脚本源码 | 最大 256 KiB |
+| 执行时间 | inline 默认 2000 ms（最大 10000）；background 默认 60000 ms（最大 600000，0 为不限） |
+| Rhai 操作数 | 5,000,000 |
+| 调用深度 | 64 |
+| 表达式深度 | 64 |
+| 字符串 | 8 MiB |
+| 数组/Map | 各 10,000 项 |
+| 变量/函数 | 各 256 |
+| 文件读写 | 单次文本 8 MiB |
+| 剪贴板文本 | 单次读取 8 MiB |
+| 剪贴板文件列表 | 最多 10000 个路径 |
+| 输入框文本 | 最多 32767 个 UTF-16 代码单元（约 32K 字符） |
+| 进程输出捕获 | 每个流 1 MiB，超出继续排空但不保存 |
+| 脚本导入 | 不支持 `import` / `eval` |
+
+说明：
+
+- 脚本是**可信配置**。QuickTools 不限制脚本访问文件系统或启动程序；请只编辑自己的配置目录。
+- `fs.recycle` 依赖 Windows 回收站；回收站不可用或文件过大时 Windows 可能要求确认永久删除。
+- 剪贴板属于用户数据：`ui.pasteText` / `ui.pasteFiles` 会读取当前剪贴板，请避免把敏感内容写入日志。
+- 没有内置网络 API；需要网络时通过 `proc.run` 调用外部程序（如 `curl`、`git`）。
+- 脚本失败不会自动回滚已经完成的操作（例如已经创建的文件夹、已经启动的进程）。
+- 错误会写入日志；`errorUi: "dialog"` 时会额外弹窗。Inline 脚本的错误对话框会阻塞菜单线程。
+- 干跑（`--dry-run`）只跳过写入、进程启动和 UI 操作；读取类操作仍会执行。
+
+---
+
+## 6. 案例
+
+### 6.1 新建文件夹（inline 脚本）
+
+`fs.newFolder` 创建目录并返回路径，`ui.beginRename` 进入内联重命名。
+在文件夹背景上执行时会优先复用当前 Explorer 视图；如果当前视图不可复用，
+则打开父文件夹并选中新文件夹（与资源管理器自带“新建文件夹”行为一致）。
+
+```json
+{
+  "id": "new-folder",
+  "title": "新建文件夹",
+  "icon": "shell32.dll,3",
+  "scopes": ["directory", "background", "drive"],
+  "order": 0,
+  "action": {
+    "type": "script",
+    "mode": "inline",
+    "timeoutMs": 2000,
+    "source": [
+      "let dir = fs.newFolder(\"新建文件夹\");",
+      "ui.beginRename(dir);"
+    ]
+  }
+}
+```
+
+### 6.2 新建 Git 项目（inline）
+
+创建文件夹 → 异步启动 `git init` → 进入重命名。`proc.run` 不等待 git，因此不会卡住菜单。
+
+```json
+{
+  "id": "new-git-project",
+  "title": "新建 Git 项目",
+  "icon": "git.exe",
+  "order": 20,
+  "action": {
+    "type": "script",
+    "mode": "inline",
+    "source": [
+      "let dir = fs.newFolder(\"MyProject\");",
+      "if proc.hasProgram(\"git\") {",
+      "    proc.run(\"git\", [\"init\"], #{ cwd: dir });",
+      "} else {",
+      "    ui.alert(\"未找到 git，可在终端中手动初始化\");",
+      "}",
+      "ui.beginRename(dir);"
+    ]
+  }
+}
+```
+
+> `git.exe` 是控制台程序，它的嵌入图标就是通用控制台窗口。想要 Git 的彩色标志，可以把 `icon` 指向 Git for Windows 的图标文件：`C:\\Program Files\\Git\\mingw64\\share\\git\\git-for-windows.ico`（按实际安装位置调整）。
+
+### 6.3 用 Vite 创建前端项目（background）
+
+适合耗时较长的命令。完成后选中目录；background 模式不能自动进入重命名。
+
+```json
+{
+  "id": "new-vite",
+  "title": "新建 Vite 项目",
+  "icon": "node.exe",
+  "order": 25,
+  "action": {
+    "type": "script",
+    "mode": "background",
+    "timeoutMs": 180000,
+    "errorUi": "dialog",
+    "source": [
+      "let dir = fs.newFolder(\"vite-app\");",
+      "let result = proc.runSync(\"npm\", [\"create\", \"vite@latest\", \".\", \"--\", \"--template\", \"vanilla\"], #{ cwd: dir, timeoutMs: 120000 });",
+      "if result.code != 0 { throw \"npm 失败：\" + result.stderr; }",
+      "ui.select(dir);"
+    ]
+  }
+}
+```
+
+### 6.4 新建 README 模板
+
+```json
+{
+  "id": "new-readme",
+  "title": "新建 README.md",
+  "icon": "notepad.exe",
+  "scopes": ["directory", "background", "drive"],
+  "order": 40,
+  "action": {
+    "type": "script",
+    "mode": "inline",
+    "source": [
+      "let dir = system.baseDir;",
+      "let title = dir.name;",
+      "let file = fs.newFile(\"README.md\", \"# \" + title + \"\\n\\n\", #{ overwrite: false });",
+      "ui.beginRename(file);"
+    ]
+  }
+}
+```
+
+`fs.newFile` 默认不覆盖；重复执行会报错并写日志。
+
+### 6.5 复制路径（正斜杠）
+
+适用于文件、文件夹、驱动器根目录、空白处和多选；多选时每行一个路径。`path.slash` 会把 `D:\a\1.txt` 转成 `D:/a/1.txt`。
+
+```json
+{
+  "id": "copy-path",
+  "title": "复制路径(正斜杠)",
+  "icon": "shell32.dll,134",
+  "scopes": ["file", "directory", "drive", "background", "multiple"],
+  "order": 30,
+  "action": {
+    "type": "script",
+    "mode": "inline",
+    "source": [
+      "let paths = system.selected;",
+      "if paths.is_empty() && system.hasBaseDir { paths = [system.baseDir]; }",
+      "if paths.is_empty() { throw \"无法确定要复制的路径\"; }",
+      "let text = \"\";",
+      "for path in paths {",
+      "    if text != \"\" { text += \"\\n\"; }",
+      "    text += path.slash;",
+      "}",
+      "ui.copy(text);"
+    ]
+  }
+}
+```
+
+### 6.6 以管理员身份打开终端
+
+```json
+{
+  "id": "admin-terminal",
+  "title": "在此处打开管理员终端",
+  "icon": "wt.exe",
+  "order": 60,
+  "action": {
+    "type": "script",
+    "mode": "inline",
+    "source": [
+      "proc.runElevated(\"wt.exe\", [\"-d\", system.baseDir.path]);"
+    ]
+  }
+}
+```
+
+管理员命令由脚本调用 `proc.runElevated`，菜单图标不会自动加盾牌；可以自行指定带盾牌的图标。需要自动盾牌时，使用 `action.type: "run"` 且 `elevated: true`。
+
+### 6.7 清理构建目录（带确认）
+
+```json
+{
+  "id": "clean-build",
+  "title": "清理 build 目录",
+  "icon": "shell32.dll,32",
+  "scopes": ["directory", "background", "drive"],
+  "order": 70,
+  "action": {
+    "type": "script",
+    "mode": "background",
+    "errorUi": "dialog",
+    "source": [
+      "let dir = system.baseDir.join(\"build\");",
+      "if dir.exists {",
+      "    if ui.confirm(\"确定删除 \" + dir.path + \" 吗？\") {",
+      "        fs.removeDirAll(dir);",
+      "        ui.notify(\"已清理 build\");",
+      "    }",
+      "} else {",
+      "    ui.notify(\"没有 build 目录\");",
+      "}"
+    ]
+  }
+}
+```
+
+### 6.8 遍历选中项并批量处理
+
+```rhai
+for path in system.selected {
+    if path.isFile && path.name.ends_with(".txt") {
+        let text = fs.readText(path);
+        fs.writeText(path.withExtension(".bak"), text);
+    }
+}
+ui.refresh(system.baseDir);
+```
+
+### 6.9 使用独立脚本文件
+
+`commands.json`：
+
+```json
+{
+  "configVersion": 2,
+  "commands": [
+    {
+      "id": "new-project",
+      "title": "新建项目",
+      "icon": "Code.exe",
+      "order": 10,
+      "action": {
+        "type": "script",
+        "mode": "background",
+        "file": "scripts/new-project.rhai",
+        "timeoutMs": 120000,
+        "errorUi": "dialog"
+      }
+    }
+  ]
+}
+```
+
+`%LOCALAPPDATA%\QuickTools\scripts\new-project.rhai`：
+
+```rhai
+let dir = fs.newFolder("project-" + system.timestamp());
+fs.writeText(dir.join("README.md"), "# 新项目\n");
+fs.mkdir(dir.join("src"));
+
+let result = proc.runSync("git", ["init"], #{ cwd: dir, timeoutMs: 15000 });
+if result.code != 0 {
+    throw "git init 失败：" + result.stderr;
+}
+
+ui.select(dir);
+```
+
+### 6.10 dry-run 检查
+
+```powershell
+# 只打印将要执行的操作
+.\target\release\QuickToolsLauncher.exe --command new-project --path D:\workspace\demo --dry-run
+
+# 校验 JSON 与脚本语法
+.\target\release\QuickToolsLauncher.exe --check-config
+
+# 查看实际加载的命令
+.\target\release\QuickToolsLauncher.exe --list
+```
+
+### 6.11 用 pwsh 打开 .ps1
+
+`extensions` 让命令只对 `.ps1` 文件显示。`-NoExit` 保留窗口查看输出，`-ExecutionPolicy Bypass` 只对本次运行生效；文件右键时工作目录会自动设为脚本所在目录。
+
+```json
+{
+  "id": "pwsh-open",
+  "title": "使用 pwsh 打开",
+  "icon": "pwsh.exe",
+  "scopes": ["file"],
+  "extensions": ["ps1"],
+  "order": 20,
+  "action": {
+    "type": "run",
+    "executable": "pwsh.exe",
+    "arguments": ["-NoLogo", "-NoExit", "-ExecutionPolicy", "Bypass", "-File", "{file}"],
+    "elevated": false
+  }
+}
+```
+
+管理员版本把 `elevated` 改为 `true`，并把 `id`/`title` 改成不同的值即可；`elevated: true` 会自动在图标右下角合成 UAC 盾牌。
+
+### 6.12 使用微信输入法隔空传送
+
+选中文件或文件夹后，把每个选中项交给微信输入法注册的 `WeTypeFileTransfer` Shell 动词。
+微信输入法会把它们汇总到同一个隔空传送窗口，不需要在 QuickTools 里写死微信输入法的安装路径。
+
+```json
+{
+  "id": "wetype-transfer",
+  "title": "使用微信输入法隔空传送",
+  "scopes": ["file", "directory", "multiple"],
+  "order": 35,
+  "action": {
+    "type": "script",
+    "mode": "inline",
+    "timeoutMs": 10000,
+    "source": [
+      "if system.selected.is_empty() { throw \"没有选中文件\"; }",
+      "for path in system.selected {",
+      "    proc.shellVerb(\"WeTypeFileTransfer\", path);",
+      "}"
+    ]
+  }
+}
+```
+
+> Shell 动词由微信输入法安装或更新时自行注册；没有安装微信输入法时，该命令会执行失败并写入日志。
+
+### 6.13 输入项目名称并创建（输入框）
+
+```json
+{
+  "id": "new-project-prompt",
+  "title": "新建项目…",
+  "icon": "shell32.dll,3",
+  "scopes": ["directory", "background", "drive"],
+  "order": 35,
+  "action": {
+    "type": "script",
+    "mode": "inline",
+    "timeoutMs": 10000,
+    "errorUi": "log",
+    "source": [
+      "let name = ui.input(\"项目名称\", #{ initial: \"MyProject\", title: \"新建项目\" });",
+      "if name == \"\" {",
+      "    system.log(\"用户取消了输入\");",
+      "} else {",
+      "    let dir = fs.newFolder(name);",
+      "    if proc.hasProgram(\"git\") {",
+      "        proc.run(\"git\", [\"init\"], #{ cwd: dir });",
+      "    }",
+      "    ui.beginRename(dir);",
+      "}"
+    ]
+  }
+}
+```
+
+需要多行输入或密码时：
+
+```rhai
+let message = ui.inputResult("提交信息", #{ multiline: true, title: "Git 提交", initial: "feat: " });
+if message.ok {
+    proc.runSync("git", ["commit", "-m", message.value], #{ cwd: system.baseDir });
+}
+
+let token = ui.inputResult("访问令牌", #{ password: true, title: "登录" });
+if !token.ok { throw "已取消"; }
+```
+
+`ui.input` 取消时返回空字符串；`ui.inputResult` 的 `ok` 才是可靠的取消判断。
+
+---
+
+## 7. 故障排查
+
+| 现象 | 处理 |
+| --- | --- |
+| 菜单没有出现命令 | 检查 `scopes` 是否包含当前右键位置、`extensions` 是否匹配文件扩展名；运行 `--list` 查看实际加载结果。 |
+| `.ps1` 文件没有 pwsh 命令 | 确认 `scopes` 包含 `file`、`extensions` 包含 `ps1`；扩展名过滤只对单个文件生效，多选时该命令会隐藏。 |
+| 修改配置不生效 | QuickTools 每次打开菜单重新读取配置；确认编辑的是 `%LOCALAPPDATA%\QuickTools\commands.json`。 |
+| JSON 报错 | 菜单会回退到内置默认配置，并写警告日志；运行 `--check-config` 查看具体位置。 |
+| 脚本语法错误 | 运行 `--check-config`；脚本文件路径相对于配置目录。 |
+| 脚本执行失败 | 查看 `%LOCALAPPDATA%\QuickTools\logs\shell.log`；可把 `errorUi` 设为 `dialog` 查看弹窗。 |
+| `ui.beginRename` 报错 | 脚本处于 `background` 模式；改为 `inline` 或改用 `ui.select`。 |
+| `ui.input` 取消后脚本继续执行 | 取消返回空字符串，与输入空字符串无法区分；需要区分时改用 `ui.inputResult` 并检查 `result.ok`。 |
+| 中文输出乱码 | QuickTools 先按 UTF-8 解码进程输出，失败时使用系统 OEM 代码页；仍乱码时在命令前 `chcp 65001` 或让程序输出 UTF-8。 |
+| inline 脚本超时 | 把耗时操作移到 `background` 模式；inline 默认只有 2 秒。 |
+| 想确认脚本会做什么 | 用 `--dry-run` 运行；脚本中的写入、进程、UI 操作都会跳过并记录。 |
+
+日志位置：
+
+```
+%LOCALAPPDATA%\QuickTools\logs\shell.log
+```
+
