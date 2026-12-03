@@ -58,9 +58,7 @@ jobs:
           name: QuickTools-installer
           path: |
             packaging/out/*_installer.zip
-            packaging/out/*.msix
             packaging/out/SHA256SUMS.txt
-            packaging/certs/QuickTools.cer
           if-no-files-found: error
           retention-days: 14
 
@@ -71,6 +69,4 @@ jobs:
           generate_release_notes: true
           files: |
             packaging/out/*_installer.zip
-            packaging/out/*.msix
             packaging/out/SHA256SUMS.txt
-            packaging/certs/QuickTools.cer

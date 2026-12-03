@@ -184,10 +184,11 @@ cd quick-tools
 
 私钥只保存在当前用户的证书存储中，仓库里没有 PFX，也没有密码。
 
-GitHub Actions 会在 `windows-latest` 上执行同一套构建脚本，上传 installer ZIP、MSIX、
-`SHA256SUMS.txt` 与本次构建生成的 `QuickTools.cer`；推送 `v*` 标签时还会自动创建 Release
-并附带这些文件。CI 的 runner 是一次性的，因此每个 Release 会生成一张新的临时证书，私钥
-不会离开该次构建；更新时安装脚本会自动信任新证书并清理旧证书。
+GitHub Actions 会在 `windows-latest` 上执行同一套构建脚本，上传 installer ZIP 和
+`SHA256SUMS.txt`；推送 `v*` 标签时会自动创建 Release，仅附带这两个文件。MSIX 和
+`QuickTools.cer` 保留在 installer ZIP 内，不单独发布。CI 的 runner 是一次性的，因此
+每个 Release 会生成一张新的临时证书，私钥不会离开该次构建；更新时安装脚本会自动信任
+新证书并清理旧证书。
 
 只想验证打包、不签名（不生成 installer ZIP）：
 
@@ -219,8 +220,9 @@ GitHub Actions 会在 `windows-latest` 上执行同一套构建脚本，上传 i
 本地构建后也可以直接运行 `.\packaging\install.ps1`：脚本会在 `packaging\out` 中找到 MSIX，
 并自动完成同样的证书处理。无需手动下载或导入证书。
 
-Release 页面同时提供 `SHA256SUMS.txt`，可用于核对下载的 installer ZIP、MSIX 和证书。
-请只从本项目的官方 GitHub Releases 下载，不要使用来源不明的重新打包版本。
+Release 页面同时提供 `SHA256SUMS.txt`，可用于核对下载的 installer ZIP；解压后也可以用它
+核对 ZIP 内的 MSIX 和证书。请只从本项目的官方 GitHub Releases 下载，不要使用来源不明的
+重新打包版本。
 
 ### 从源码构建（推荐给安全敏感用户）
 
