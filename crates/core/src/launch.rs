@@ -190,29 +190,26 @@ pub fn quote_arg(argument: &str) -> String {
 }
 
 pub(crate) fn substitute(template: &str, base: &Path, selected: &[PathBuf]) -> String {
-    let name = base
-        .file_name()
-        .map(|value| value.to_string_lossy().into_owned())
-        .unwrap_or_else(|| base.to_string_lossy().into_owned());
-    let parent = base
-        .parent()
-        .map(|value| value.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let file = selected
-        .first()
-        .map(|value| value.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let file_name = selected
-        .first()
-        .and_then(|value| value.file_name())
-        .map(|value| value.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    template
-        .replace("{path}", &base.to_string_lossy())
-        .replace("{name}", &name)
-        .replace("{parent}", &parent)
-        .replace("{file}", &file)
-        .replace("{fileName}", &file_name)
+    let invocation = Invocation {
+        scope: crate::config::Scope::Background,
+        base_dir: Some(base.to_path_buf()),
+        selected: selected.to_vec(),
+    };
+    crate::template::render(template, &invocation)
+}
+
+/// Expands `{files}` into one argument per selected path. When the token is
+/// embedded in a larger argument, the paths are joined with spaces.
+fn expand_arguments(arguments: &[String], base: &Path, selected: &[PathBuf]) -> Vec<String> {
+    let mut expanded = Vec::new();
+    for argument in arguments {
+        if argument == "{files}" {
+            expanded.extend(selected.iter().map(|path| format!("{}", path.display())));
+        } else {
+            expanded.push(substitute(argument, base, selected));
+        }
+    }
+    expanded
 }
 
 /// Shared execution state for one invocation.
@@ -223,11 +220,26 @@ pub(crate) fn substitute(template: &str, base: &Path, selected: &[PathBuf]) -> S
 pub struct ExecutionContext {
     pub dry_run: bool,
     pub host: Rc<dyn Host>,
+    /// Extra script parameters supplied by the CLI. They override values from
+    /// `action.params` for the current invocation only.
+    pub params: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 impl ExecutionContext {
     pub fn new(dry_run: bool, host: Rc<dyn Host>) -> Self {
-        Self { dry_run, host }
+        Self {
+            dry_run,
+            host,
+            params: std::collections::BTreeMap::new(),
+        }
+    }
+
+    pub fn with_params(
+        mut self,
+        params: std::collections::BTreeMap<String, serde_json::Value>,
+    ) -> Self {
+        self.params = params;
+        self
     }
 }
 
@@ -286,10 +298,7 @@ pub(crate) fn run_program(
     dry_run: bool,
 ) -> Result<(), String> {
     let resolved = resolve_executable(executable);
-    let expanded_arguments: Vec<String> = arguments
-        .iter()
-        .map(|argument| substitute(argument, base, selected))
-        .collect();
+    let expanded_arguments = expand_arguments(arguments, base, selected);
     let parameters = expanded_arguments
         .iter()
         .map(|argument| quote_arg(argument))
@@ -348,6 +357,7 @@ pub fn execute(
             executable,
             arguments,
             elevated,
+            error_ui,
         } => {
             let base = invocation
                 .base_dir
@@ -356,14 +366,24 @@ pub fn execute(
             if !base.is_dir() {
                 return Err(format!("目标不是文件夹：{}", base.display()));
             }
-            run_program(
+            let result = run_program(
                 executable,
                 arguments,
                 *elevated,
                 base,
                 &invocation.selected,
                 context.dry_run,
-            )
+            );
+            if let Err(error) = &result {
+                if *error_ui == crate::config::ErrorUi::Dialog && !context.dry_run {
+                    platform::message_box(
+                        &format!("命令 {} 启动失败：\n\n{error}", spec.title),
+                        "QuickTools",
+                        platform::MessageKind::Error,
+                    );
+                }
+            }
+            result
         }
         Action::Script(script) => crate::script::run(script, invocation, context),
     }

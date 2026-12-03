@@ -13,7 +13,10 @@ use crate::config::{ErrorUi, Invocation, ScriptMode, ScriptSpec};
 use crate::host::Host;
 use crate::launch::quote_arg;
 use crate::{log, platform, ExecutionContext};
-use rhai::{Array, Dynamic, Engine, EvalAltResult, Map, Position, Scope};
+use rhai::module_resolvers::FileModuleResolver;
+use rhai::serde::{from_dynamic, to_dynamic};
+use rhai::{Array, Blob, Dynamic, Engine, EvalAltResult, Map, Position, Scope};
+use sha2::{Digest, Sha256, Sha512};
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -29,7 +32,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HANDLE, WAIT_TIMEOUT};
-use windows::Win32::Globalization::{GetOEMCP, MultiByteToWideChar, MULTI_BYTE_TO_WIDE_CHAR_FLAGS};
+use windows::Win32::Globalization::{
+    GetACP, GetOEMCP, MultiByteToWideChar, WideCharToMultiByte, MULTI_BYTE_TO_WIDE_CHAR_FLAGS,
+};
 use windows::Win32::System::Threading::{
     GetExitCodeProcess, WaitForSingleObject, CREATE_NEW_CONSOLE, CREATE_NO_WINDOW, INFINITE,
 };
@@ -73,6 +78,9 @@ struct Runtime {
     mode: ScriptMode,
     origin: String,
     timeout: Option<Rc<TimeoutClock>>,
+    params: Dynamic,
+    command_id: String,
+    command_title: String,
 }
 
 impl Runtime {
@@ -174,6 +182,17 @@ fn stringify(value: &Dynamic) -> Option<String> {
         return Some(path.text());
     }
     value.clone().into_string().ok()
+}
+
+fn json_stringify(value: &Dynamic, pretty: bool) -> Result<String, String> {
+    let value: serde_json::Value =
+        from_dynamic(value).map_err(|error| format!("值无法转换为 JSON：{error}"))?;
+    if pretty {
+        serde_json::to_string_pretty(&value)
+    } else {
+        serde_json::to_string(&value)
+    }
+    .map_err(|error| format!("JSON 序列化失败：{error}"))
 }
 
 fn dynamic_path(value: &Dynamic) -> Option<PathBuf> {
@@ -306,6 +325,11 @@ fn register_system(engine: &mut Engine) {
     engine.register_get("tempDir", |_api: &mut SystemApi| {
         PathValue(std::env::temp_dir())
     });
+    engine.register_get("commandId", |api: &mut SystemApi| api.rt.command_id.clone());
+    engine.register_get("commandTitle", |api: &mut SystemApi| {
+        api.rt.command_title.clone()
+    });
+    engine.register_get("params", |api: &mut SystemApi| api.rt.params.clone());
 
     engine.register_fn("env", |_api: &mut SystemApi, name: &str| -> String {
         _api.env(name)
@@ -329,6 +353,29 @@ fn register_system(engine: &mut Engine) {
         platform::expand_env(text)
     });
     engine.register_fn(
+        "jsonParse",
+        |_api: &mut SystemApi, text: &str| -> Result<Dynamic, Box<EvalAltResult>> {
+            let value: serde_json::Value = serde_json::from_str(text)
+                .map_err(|error| eval_error(format!("JSON 解析失败：{error}")))?;
+            to_dynamic(value).map_err(|error| eval_error(format!("JSON 转换失败：{error}")))
+        },
+    );
+    engine.register_fn(
+        "jsonStringify",
+        |_api: &mut SystemApi, value: Dynamic| -> Result<String, Box<EvalAltResult>> {
+            json_stringify(&value, false).map_err(eval_error)
+        },
+    );
+    engine.register_fn(
+        "jsonStringify",
+        |_api: &mut SystemApi,
+         value: Dynamic,
+         pretty: bool|
+         -> Result<String, Box<EvalAltResult>> {
+            json_stringify(&value, pretty).map_err(eval_error)
+        },
+    );
+    engine.register_fn(
         "folder",
         |api: &mut SystemApi, name: &str| -> Result<PathValue, Box<EvalAltResult>> {
             api.folder(name).map_err(eval_error)
@@ -343,6 +390,270 @@ fn register_system(engine: &mut Engine) {
 #[derive(Clone)]
 struct FsApi {
     rt: Rc<Runtime>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TextEncoding {
+    Auto,
+    Utf8,
+    Utf8Bom,
+    Utf16Le,
+    Utf16Be,
+    Ansi,
+}
+
+impl TextEncoding {
+    fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "utf8" | "utf-8" => Some(Self::Utf8),
+            "utf8bom" | "utf8-bom" | "utf8 bom" => Some(Self::Utf8Bom),
+            "utf16le" | "utf-16le" | "unicode" => Some(Self::Utf16Le),
+            "utf16be" | "utf-16be" => Some(Self::Utf16Be),
+            "ansi" | "mbcs" | "system" => Some(Self::Ansi),
+            _ => None,
+        }
+    }
+
+    fn from_options(options: Option<&Map>, default: Self, name: &str) -> Result<Self, String> {
+        let Some(options) = options else {
+            return Ok(default);
+        };
+        let Some(value) = options.get("encoding") else {
+            return Ok(default);
+        };
+        let value = stringify(value).ok_or_else(|| String::from("选项 encoding 必须是字符串"))?;
+        Self::parse(&value)
+            .ok_or_else(|| format!("无法识别的 {name} 编码：{value}（可用：auto、utf8、utf8bom、utf16le、utf16be、ansi）"))
+    }
+
+    fn decode(self, bytes: &[u8]) -> Result<String, String> {
+        match self {
+            Self::Auto => decode_auto(bytes),
+            Self::Utf8 => String::from_utf8(bytes.to_vec())
+                .map_err(|error| format!("文件不是有效的 UTF-8：{error}")),
+            Self::Utf8Bom => {
+                let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+                String::from_utf8(bytes.to_vec())
+                    .map_err(|error| format!("文件不是有效的 UTF-8：{error}"))
+            }
+            Self::Utf16Le => decode_utf16(bytes, true),
+            Self::Utf16Be => decode_utf16(bytes, false),
+            Self::Ansi => decode_ansi(bytes),
+        }
+    }
+
+    fn encode(self, text: &str) -> Result<Vec<u8>, String> {
+        match self {
+            Self::Auto | Self::Utf8 => Ok(text.as_bytes().to_vec()),
+            Self::Utf8Bom => {
+                let mut bytes = Vec::with_capacity(text.len() + 3);
+                bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+                bytes.extend_from_slice(text.as_bytes());
+                Ok(bytes)
+            }
+            Self::Utf16Le => Ok(encode_utf16(text, true)),
+            Self::Utf16Be => Ok(encode_utf16(text, false)),
+            Self::Ansi => encode_ansi(text),
+        }
+    }
+}
+
+fn decode_auto(bytes: &[u8]) -> Result<String, String> {
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return TextEncoding::Utf8Bom.decode(bytes);
+    }
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        return TextEncoding::Utf16Le.decode(bytes);
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        return TextEncoding::Utf16Be.decode(bytes);
+    }
+    match String::from_utf8(bytes.to_vec()) {
+        Ok(text) => Ok(text),
+        Err(_) => decode_ansi(bytes),
+    }
+}
+
+fn decode_utf16(bytes: &[u8], little_endian: bool) -> Result<String, String> {
+    let has_bom = (little_endian && bytes.starts_with(&[0xFF, 0xFE]))
+        || (!little_endian && bytes.starts_with(&[0xFE, 0xFF]));
+    let bytes = if has_bom { &bytes[2..] } else { bytes };
+    if bytes.len() % 2 != 0 {
+        return Err("UTF-16 文件长度不是偶数".to_owned());
+    }
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| {
+            if little_endian {
+                u16::from_le_bytes(*pair)
+            } else {
+                u16::from_be_bytes(*pair)
+            }
+        })
+        .collect();
+    String::from_utf16(&units).map_err(|error| format!("文件不是有效的 UTF-16：{error}"))
+}
+
+fn encode_utf16(text: &str, little_endian: bool) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(text.len() * 2 + 2);
+    if little_endian {
+        bytes.extend_from_slice(&[0xFF, 0xFE]);
+    } else {
+        bytes.extend_from_slice(&[0xFE, 0xFF]);
+    }
+    for unit in text.encode_utf16() {
+        if little_endian {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        } else {
+            bytes.extend_from_slice(&unit.to_be_bytes());
+        }
+    }
+    bytes
+}
+
+fn decode_ansi(bytes: &[u8]) -> Result<String, String> {
+    let codepage = unsafe { GetACP() };
+    let flags = MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0);
+    let needed = unsafe { MultiByteToWideChar(codepage, flags, bytes, None) };
+    if needed <= 0 {
+        return Ok(String::from_utf8_lossy(bytes).into_owned());
+    }
+    let mut buffer = vec![0u16; needed as usize];
+    let written = unsafe { MultiByteToWideChar(codepage, flags, bytes, Some(&mut buffer)) };
+    if written <= 0 {
+        return Ok(String::from_utf8_lossy(bytes).into_owned());
+    }
+    Ok(String::from_utf16_lossy(&buffer[..written as usize]))
+}
+
+fn encode_ansi(text: &str) -> Result<Vec<u8>, String> {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let codepage = unsafe { GetACP() };
+    let needed = unsafe {
+        WideCharToMultiByte(
+            codepage,
+            0,
+            &units,
+            None,
+            windows::core::PCSTR::null(),
+            None,
+        )
+    };
+    if needed <= 0 {
+        return Err("文本无法转换为系统 ANSI 编码（可能包含该代码页不支持的字符）".to_owned());
+    }
+    let mut buffer = vec![0u8; needed as usize];
+    let written = unsafe {
+        WideCharToMultiByte(
+            codepage,
+            0,
+            &units,
+            Some(&mut buffer),
+            windows::core::PCSTR::null(),
+            None,
+        )
+    };
+    if written <= 0 {
+        return Err("文本无法转换为系统 ANSI 编码".to_owned());
+    }
+    buffer.truncate(written as usize);
+    Ok(buffer)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConflictPolicy {
+    Error,
+    Overwrite,
+    Rename,
+}
+
+impl ConflictPolicy {
+    fn from_options(options: Option<&Map>) -> Result<Self, String> {
+        let Some(options) = options else {
+            return Ok(Self::Error);
+        };
+        let Some(value) = options.get("conflict") else {
+            return Ok(Self::Error);
+        };
+        let value = stringify(value).ok_or_else(|| "选项 conflict 必须是字符串".to_owned())?;
+        match value.trim().to_ascii_lowercase().as_str() {
+            "error" | "fail" => Ok(Self::Error),
+            "overwrite" | "replace" => Ok(Self::Overwrite),
+            "rename" | "unique" => Ok(Self::Rename),
+            _ => Err(format!(
+                "无法识别的 conflict 策略：{value}（可用：error、overwrite、rename）"
+            )),
+        }
+    }
+}
+
+/// Normalizes separators, `.` and `..` without touching the filesystem, then
+/// lowercases the result so comparisons are case-insensitive on Windows.
+fn normalized_path(path: &Path) -> String {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    format!("{}", path.display()).to_lowercase()
+}
+
+fn same_path(left: &Path, right: &Path) -> bool {
+    normalized_path(left) == normalized_path(right)
+}
+
+/// Lexical containment check used to reject copying or moving a directory into
+/// itself. Both paths are already resolved to absolute paths by callers.
+fn path_is_within(child: &Path, parent: &Path) -> bool {
+    let child = normalized_path(child);
+    let mut parent = normalized_path(parent);
+    if !parent.ends_with('\\') {
+        parent.push('\\');
+    }
+    child.starts_with(&parent)
+}
+
+fn unique_target(target: &Path) -> PathBuf {
+    let parent = target.parent().map(Path::to_path_buf).unwrap_or_default();
+    let name = target
+        .file_stem()
+        .map(|value| value.to_string_lossy().into_owned())
+        .unwrap_or_else(|| String::from("file"));
+    let extension = target
+        .extension()
+        .map(|value| value.to_string_lossy().into_owned());
+    for index in 2..10_000u32 {
+        let candidate = match &extension {
+            Some(extension) => parent.join(format!("{name} ({index}).{extension}")),
+            None => parent.join(format!("{name} ({index})")),
+        };
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    parent.join(format!("{name} (copy)"))
+}
+
+fn resolve_conflict(from: &Path, to: &Path, policy: ConflictPolicy) -> Result<PathBuf, String> {
+    if !to.exists() {
+        return Ok(to.to_path_buf());
+    }
+    match policy {
+        ConflictPolicy::Error => Err(format!(
+            "目标已存在：{}（可设置 conflict 为 overwrite 或 rename）",
+            to.display()
+        )),
+        ConflictPolicy::Overwrite => {
+            if from.is_dir() != to.is_dir() {
+                return Err(format!(
+                    "源与目标类型不同，无法覆盖：{}（源为{}）",
+                    to.display(),
+                    if from.is_dir() { "文件夹" } else { "文件" }
+                ));
+            }
+            Ok(to.to_path_buf())
+        }
+        ConflictPolicy::Rename => Ok(unique_target(to)),
+    }
 }
 
 impl FsApi {
@@ -435,7 +746,7 @@ impl FsApi {
         Ok(PathValue(target))
     }
 
-    fn read_text(&self, path: &Path) -> Result<String, String> {
+    fn read_text(&self, path: &Path, options: Option<Map>) -> Result<String, String> {
         let path = self.rt.resolve(path);
         let metadata = std::fs::metadata(&path)
             .map_err(|error| format!("读取文件失败 {}：{error}", path.display()))?;
@@ -446,31 +757,112 @@ impl FsApi {
                 path.display()
             ));
         }
-        std::fs::read_to_string(&path)
-            .map_err(|error| format!("读取文件失败 {}：{error}", path.display()))
+        let encoding = TextEncoding::from_options(options.as_ref(), TextEncoding::Auto, "读取")?;
+        let bytes = std::fs::read(&path)
+            .map_err(|error| format!("读取文件失败 {}：{error}", path.display()))?;
+        encoding.decode(&bytes)
     }
 
-    fn write_text(&self, path: &Path, text: &str) -> Result<PathValue, String> {
+    fn read_bytes(&self, path: &Path) -> Result<Blob, String> {
+        let path = self.rt.resolve(path);
+        let metadata = std::fs::metadata(&path)
+            .map_err(|error| format!("读取文件失败 {}：{error}", path.display()))?;
+        if metadata.len() > TEXT_LIMIT as u64 {
+            return Err(format!(
+                "文件超过 {} MiB 读取限制：{}",
+                TEXT_LIMIT / 1024 / 1024,
+                path.display()
+            ));
+        }
+        std::fs::read(&path).map_err(|error| format!("读取文件失败 {}：{error}", path.display()))
+    }
+
+    fn write_text(
+        &self,
+        path: &Path,
+        text: &str,
+        options: Option<Map>,
+    ) -> Result<PathValue, String> {
         if text.len() > TEXT_LIMIT {
             return Err(format!(
                 "写入内容超过 {} MiB 限制",
                 TEXT_LIMIT / 1024 / 1024
             ));
         }
+        let encoding = TextEncoding::from_options(options.as_ref(), TextEncoding::Utf8, "写入")?;
+        let bytes = encoding.encode(text)?;
+        self.write_bytes_impl(path, &bytes, "写入")
+    }
+
+    fn write_bytes(&self, path: &Path, bytes: &[u8]) -> Result<PathValue, String> {
+        if bytes.len() > TEXT_LIMIT {
+            return Err(format!(
+                "写入内容超过 {} MiB 限制",
+                TEXT_LIMIT / 1024 / 1024
+            ));
+        }
+        self.write_bytes_impl(path, bytes, "写入")
+    }
+
+    fn write_bytes_impl(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        operation: &str,
+    ) -> Result<PathValue, String> {
         let path = self.rt.resolve(path);
         if self.rt.dry_run {
             self.rt
-                .log(&format!("[dry-run] 写入文件：{}", path.display()));
+                .log(&format!("[dry-run] {operation}文件：{}", path.display()));
             return Ok(PathValue(path));
         }
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|error| format!("创建父目录失败 {}：{error}", parent.display()))?;
         }
-        std::fs::write(&path, text)
-            .map_err(|error| format!("写入文件失败 {}：{error}", path.display()))?;
+        std::fs::write(&path, bytes)
+            .map_err(|error| format!("{operation}文件失败 {}：{error}", path.display()))?;
         platform::notify_path(&path, false);
         Ok(PathValue(path))
+    }
+
+    fn hash(&self, path: &Path, algorithm: &str) -> Result<String, String> {
+        use std::io::Read;
+        let path = self.rt.resolve(path);
+        let mut file = std::fs::File::open(&path)
+            .map_err(|error| format!("读取文件失败 {}：{error}", path.display()))?;
+        let algorithm = algorithm.trim().to_ascii_lowercase();
+        let mut buffer = [0u8; 64 * 1024];
+        let digest: String = match algorithm.as_str() {
+            "" | "sha256" | "sha-256" => {
+                let mut hasher = Sha256::new();
+                loop {
+                    let read = file
+                        .read(&mut buffer)
+                        .map_err(|error| format!("读取文件失败 {}：{error}", path.display()))?;
+                    if read == 0 {
+                        break;
+                    }
+                    hasher.update(&buffer[..read]);
+                }
+                format!("{:x}", hasher.finalize())
+            }
+            "sha512" | "sha-512" => {
+                let mut hasher = Sha512::new();
+                loop {
+                    let read = file
+                        .read(&mut buffer)
+                        .map_err(|error| format!("读取文件失败 {}：{error}", path.display()))?;
+                    if read == 0 {
+                        break;
+                    }
+                    hasher.update(&buffer[..read]);
+                }
+                format!("{:x}", hasher.finalize())
+            }
+            other => return Err(format!("不支持的哈希算法：{other}（可用：sha256、sha512）")),
+        };
+        Ok(digest)
     }
 
     fn append_text(&self, path: &Path, text: &str) -> Result<PathValue, String> {
@@ -525,19 +917,165 @@ impl FsApi {
             .collect())
     }
 
-    fn copy(&self, from: &Path, to: &Path) -> Result<PathValue, String> {
+    fn walk(&self, path: &Path, options: Option<Map>) -> Result<Array, String> {
+        let paths = self.collect_walk(path, options)?;
+        Ok(paths
+            .into_iter()
+            .map(|path| Dynamic::from(PathValue(path)))
+            .collect())
+    }
+
+    fn collect_walk(&self, path: &Path, options: Option<Map>) -> Result<Vec<PathBuf>, String> {
+        let path = self.rt.resolve(path);
+        if !path.is_dir() {
+            return Err(format!("路径不是文件夹：{}", path.display()));
+        }
+        let mut recursive = true;
+        let mut max_depth = 32i64;
+        let mut include_files = true;
+        let mut include_dirs = true;
+        let mut follow_links = false;
+        if let Some(map) = options.as_ref() {
+            recursive = bool_option(map, "recursive", recursive)?;
+            max_depth = int_option(map, "maxDepth", max_depth)?.clamp(0, 64);
+            include_files = bool_option(map, "includeFiles", include_files)?;
+            include_dirs = bool_option(map, "includeDirs", include_dirs)?;
+            follow_links = bool_option(map, "followLinks", follow_links)?;
+        }
+
+        let mut results = Vec::new();
+        let mut pending = vec![(path, 0i64)];
+        while let Some((directory, depth)) = pending.pop() {
+            let entries = std::fs::read_dir(&directory)
+                .map_err(|error| format!("读取目录失败 {}：{error}", directory.display()))?;
+            for entry in entries {
+                let entry = entry.map_err(|error| format!("读取目录项失败：{error}"))?;
+                let entry_path = entry.path();
+                let file_type = entry
+                    .file_type()
+                    .map_err(|error| format!("读取目录项类型失败：{error}"))?;
+                let is_symlink = file_type.is_symlink();
+                let is_dir = if is_symlink {
+                    follow_links && entry_path.is_dir()
+                } else {
+                    file_type.is_dir()
+                };
+                if is_dir {
+                    if include_dirs {
+                        results.push(entry_path.clone());
+                        check_walk_limit(results.len())?;
+                    }
+                    if recursive && depth < max_depth && (follow_links || !is_symlink) {
+                        pending.push((entry_path, depth + 1));
+                    }
+                } else if include_files {
+                    results.push(entry_path);
+                    check_walk_limit(results.len())?;
+                }
+            }
+        }
+        results.sort_by(|left, right| {
+            format!("{}", left.display())
+                .to_lowercase()
+                .cmp(&format!("{}", right.display()).to_lowercase())
+        });
+        Ok(results)
+    }
+
+    fn glob(&self, pattern: &str, options: Option<Map>) -> Result<Array, String> {
+        let pattern = pattern.trim().replace('/', "\\");
+        if pattern.is_empty() {
+            return Err("glob 模式不能为空".to_owned());
+        }
+        let has_wildcard = pattern.contains('*') || pattern.contains('?');
+        let mut root = options
+            .as_ref()
+            .and_then(|map| map.get("root"))
+            .map(path_arg)
+            .transpose()?
+            .map(|path| self.rt.resolve(&path))
+            .or_else(|| self.rt.base_dir().map(Path::to_path_buf))
+            .ok_or_else(|| "无法确定 glob 的根目录".to_owned())?;
+
+        let mut relative = pattern.clone();
+        if Path::new(&pattern).is_absolute() {
+            let components: Vec<_> = Path::new(&pattern).components().collect();
+            let split = components
+                .iter()
+                .position(|component| {
+                    let text = format!("{}", Path::new(component.as_os_str()).display());
+                    text.contains('*') || text.contains('?')
+                })
+                .unwrap_or(components.len());
+            let mut prefix = PathBuf::new();
+            for component in &components[..split] {
+                prefix.push(component.as_os_str());
+            }
+            if !prefix.as_os_str().is_empty() {
+                root = prefix;
+            }
+            relative = components[split..]
+                .iter()
+                .map(|component| format!("{}", Path::new(component.as_os_str()).display()))
+                .collect::<Vec<_>>()
+                .join("\\");
+        }
+        if relative.is_empty() {
+            relative = String::from("*");
+        }
+
+        if !has_wildcard {
+            let candidate = root.join(&relative);
+            return Ok(if candidate.exists() {
+                vec![Dynamic::from(PathValue(candidate))]
+            } else {
+                Vec::new()
+            });
+        }
+
+        let entries = self.collect_walk(
+            &root,
+            Some({
+                let mut map = Map::new();
+                map.insert("maxDepth".into(), Dynamic::from(32i64));
+                map
+            }),
+        )?;
+        let mut matches = Vec::new();
+        for entry in entries {
+            let relative_path = match entry.strip_prefix(&root) {
+                Ok(path) => format!("{}", path.display()),
+                Err(_) => continue,
+            };
+            if glob_match(&relative, &relative_path) {
+                matches.push(Dynamic::from(PathValue(entry)));
+            }
+        }
+        Ok(matches)
+    }
+
+    fn copy(&self, from: &Path, to: &Path, options: Option<Map>) -> Result<PathValue, String> {
         let from = self.rt.resolve(from);
-        let to = self.rt.resolve(to);
+        let mut to = self.rt.resolve(to);
+        if !from.is_file() {
+            return Err(if from.is_dir() {
+                "源路径是文件夹，请使用 fs.copyDir".to_owned()
+            } else {
+                format!("源文件不存在：{}", from.display())
+            });
+        }
+        if same_path(&from, &to) {
+            return Err("源和目标相同".to_owned());
+        }
+        let policy = ConflictPolicy::from_options(options.as_ref())?;
+        to = resolve_conflict(&from, &to, policy)?;
         if self.rt.dry_run {
             self.rt.log(&format!(
-                "[dry-run] 复制：{} -> {}",
+                "[dry-run] 复制：{} -> {}（conflict={policy:?}）",
                 from.display(),
                 to.display()
             ));
             return Ok(PathValue(to));
-        }
-        if from.is_dir() {
-            return Err("源路径是文件夹，请使用 fs.copyDir".to_string());
         }
         if let Some(parent) = to.parent() {
             std::fs::create_dir_all(parent)
@@ -549,28 +1087,50 @@ impl FsApi {
         Ok(PathValue(to))
     }
 
-    fn copy_dir(&self, from: &Path, to: &Path) -> Result<PathValue, String> {
+    fn copy_dir(&self, from: &Path, to: &Path, options: Option<Map>) -> Result<PathValue, String> {
         let from = self.rt.resolve(from);
-        let to = self.rt.resolve(to);
+        let mut to = self.rt.resolve(to);
+        if !from.is_dir() {
+            return Err(format!("源文件夹不存在：{}", from.display()));
+        }
+        if same_path(&from, &to) {
+            return Err("源和目标相同".to_owned());
+        }
+        let policy = ConflictPolicy::from_options(options.as_ref())?;
+        to = resolve_conflict(&from, &to, policy)?;
+        if path_is_within(&to, &from) {
+            return Err("不能把文件夹复制到自身内部".to_owned());
+        }
         if self.rt.dry_run {
             self.rt.log(&format!(
-                "[dry-run] 复制目录：{} -> {}",
+                "[dry-run] 复制目录：{} -> {}（conflict={policy:?}）",
                 from.display(),
                 to.display()
             ));
             return Ok(PathValue(to));
         }
-        copy_dir_all(&from, &to)?;
+        copy_dir_all(&from, &to, policy == ConflictPolicy::Overwrite)?;
         platform::notify_path(&to, true);
         Ok(PathValue(to))
     }
 
-    fn move_path(&self, from: &Path, to: &Path) -> Result<PathValue, String> {
+    fn move_path(&self, from: &Path, to: &Path, options: Option<Map>) -> Result<PathValue, String> {
         let from = self.rt.resolve(from);
-        let to = self.rt.resolve(to);
+        let mut to = self.rt.resolve(to);
+        if !from.exists() {
+            return Err(format!("源路径不存在：{}", from.display()));
+        }
+        if same_path(&from, &to) {
+            return Err("源和目标相同".to_owned());
+        }
+        let policy = ConflictPolicy::from_options(options.as_ref())?;
+        to = resolve_conflict(&from, &to, policy)?;
+        if from.is_dir() && path_is_within(&to, &from) {
+            return Err("不能把文件夹移动到自身内部".to_owned());
+        }
         if self.rt.dry_run {
             self.rt.log(&format!(
-                "[dry-run] 移动：{} -> {}",
+                "[dry-run] 移动：{} -> {}（conflict={policy:?}）",
                 from.display(),
                 to.display()
             ));
@@ -580,10 +1140,25 @@ impl FsApi {
             std::fs::create_dir_all(parent)
                 .map_err(|error| format!("创建目标目录失败 {}：{error}", parent.display()))?;
         }
+
+        let from_is_dir = from.is_dir();
+        if to.exists() {
+            if from_is_dir && to.is_dir() {
+                copy_dir_all(&from, &to, true)?;
+                std::fs::remove_dir_all(&from).map_err(|error| {
+                    format!("合并完成但删除源目录失败 {}：{error}", from.display())
+                })?;
+                platform::notify_path(&from, true);
+                platform::notify_path(&to, true);
+                return Ok(PathValue(to));
+            }
+            remove_path(&to)?;
+        }
+
         match std::fs::rename(&from, &to) {
             Ok(()) => {}
-            Err(_) if from.is_dir() => {
-                copy_dir_all(&from, &to)?;
+            Err(_) if from_is_dir => {
+                copy_dir_all(&from, &to, false)?;
                 std::fs::remove_dir_all(&from).map_err(|error| {
                     format!("复制完成但删除源目录失败 {}：{error}", from.display())
                 })?;
@@ -597,8 +1172,8 @@ impl FsApi {
                 })?;
             }
         }
-        platform::notify_path(&from, from.is_dir());
-        platform::notify_path(&to, to.is_dir());
+        platform::notify_path(&from, from_is_dir);
+        platform::notify_path(&to, from_is_dir);
         Ok(PathValue(to))
     }
 
@@ -706,7 +1281,7 @@ fn time_ms(value: std::io::Result<std::time::SystemTime>) -> i64 {
         .unwrap_or(0)
 }
 
-fn copy_dir_all(from: &Path, to: &Path) -> Result<(), String> {
+fn copy_dir_all(from: &Path, to: &Path, overwrite: bool) -> Result<(), String> {
     std::fs::create_dir_all(to)
         .map_err(|error| format!("创建目录失败 {}：{error}", to.display()))?;
     for entry in std::fs::read_dir(from)
@@ -718,8 +1293,23 @@ fn copy_dir_all(from: &Path, to: &Path) -> Result<(), String> {
             .file_type()
             .map_err(|error| format!("读取目录项类型失败：{error}"))?;
         if file_type.is_dir() {
-            copy_dir_all(&entry.path(), &target)?;
+            if target.exists() && !target.is_dir() {
+                if !overwrite {
+                    return Err(format!("目标已存在且不是文件夹：{}", target.display()));
+                }
+                remove_path(&target)?;
+            }
+            copy_dir_all(&entry.path(), &target, overwrite)?;
         } else {
+            if target.exists() {
+                if !overwrite {
+                    return Err(format!(
+                        "目标已存在：{}（可设置 conflict 为 overwrite 或 rename）",
+                        target.display()
+                    ));
+                }
+                remove_path(&target)?;
+            }
             std::fs::copy(entry.path(), &target).map_err(|error| {
                 format!(
                     "复制文件失败 {} -> {}：{error}",
@@ -730,6 +1320,80 @@ fn copy_dir_all(from: &Path, to: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn check_walk_limit(count: usize) -> Result<(), String> {
+    if count > MAX_LIST_ENTRIES {
+        return Err(format!("遍历结果超过 {MAX_LIST_ENTRIES} 条限制"));
+    }
+    Ok(())
+}
+
+/// Simple glob matcher: `*` and `?` do not cross a path separator, `**`
+/// crosses directories, and matching is case-insensitive on Windows.
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let pattern: Vec<char> = pattern.to_ascii_lowercase().chars().collect();
+    let text: Vec<char> = text.to_ascii_lowercase().chars().collect();
+    let mut memo = vec![vec![None; text.len() + 1]; pattern.len() + 1];
+    glob_match_inner(&pattern, &text, 0, 0, &mut memo)
+}
+
+fn glob_match_inner(
+    pattern: &[char],
+    text: &[char],
+    pattern_index: usize,
+    text_index: usize,
+    memo: &mut [Vec<Option<bool>>],
+) -> bool {
+    if let Some(result) = memo[pattern_index][text_index] {
+        return result;
+    }
+    let result = if pattern_index == pattern.len() {
+        text_index == text.len()
+    } else {
+        let current = pattern[pattern_index];
+        let double_star = current == '*' && pattern.get(pattern_index + 1) == Some(&'*');
+        if double_star {
+            glob_match_inner(pattern, text, pattern_index + 2, text_index, memo)
+                || (pattern.get(pattern_index + 2) == Some(&'\\')
+                    && glob_match_inner(pattern, text, pattern_index + 3, text_index, memo))
+                || (text_index < text.len()
+                    && glob_match_inner(pattern, text, pattern_index, text_index + 1, memo))
+        } else {
+            match current {
+                '*' => {
+                    glob_match_inner(pattern, text, pattern_index + 1, text_index, memo)
+                        || (text_index < text.len()
+                            && text[text_index] != '\\'
+                            && glob_match_inner(pattern, text, pattern_index, text_index + 1, memo))
+                }
+                '?' => {
+                    text_index < text.len()
+                        && text[text_index] != '\\'
+                        && glob_match_inner(pattern, text, pattern_index + 1, text_index + 1, memo)
+                }
+                other => {
+                    text_index < text.len()
+                        && text[text_index] == other
+                        && glob_match_inner(pattern, text, pattern_index + 1, text_index + 1, memo)
+                }
+            }
+        }
+    };
+    memo[pattern_index][text_index] = Some(result);
+    result
+}
+
+fn remove_path(path: &Path) -> Result<(), String> {
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|error| format!("读取路径信息失败 {}：{error}", path.display()))?;
+    if metadata.file_type().is_symlink() || metadata.is_file() {
+        std::fs::remove_file(path)
+            .map_err(|error| format!("删除文件失败 {}：{error}", path.display()))
+    } else {
+        std::fs::remove_dir_all(path)
+            .map_err(|error| format!("删除目录失败 {}：{error}", path.display()))
+    }
 }
 
 fn register_fs(engine: &mut Engine) {
@@ -785,14 +1449,61 @@ fn register_fs(engine: &mut Engine) {
         "readText",
         |api: &mut FsApi, path: Dynamic| -> Result<String, Box<EvalAltResult>> {
             let path = path_arg(&path).map_err(eval_error)?;
-            api.read_text(&path).map_err(eval_error)
+            api.read_text(&path, None).map_err(eval_error)
+        },
+    );
+    engine.register_fn(
+        "readText",
+        |api: &mut FsApi, path: Dynamic, options: Map| -> Result<String, Box<EvalAltResult>> {
+            let path = path_arg(&path).map_err(eval_error)?;
+            api.read_text(&path, Some(options)).map_err(eval_error)
         },
     );
     engine.register_fn(
         "writeText",
         |api: &mut FsApi, path: Dynamic, text: &str| -> Result<PathValue, Box<EvalAltResult>> {
             let path = path_arg(&path).map_err(eval_error)?;
-            api.write_text(&path, text).map_err(eval_error)
+            api.write_text(&path, text, None).map_err(eval_error)
+        },
+    );
+    engine.register_fn(
+        "writeText",
+        |api: &mut FsApi,
+         path: Dynamic,
+         text: &str,
+         options: Map|
+         -> Result<PathValue, Box<EvalAltResult>> {
+            let path = path_arg(&path).map_err(eval_error)?;
+            api.write_text(&path, text, Some(options))
+                .map_err(eval_error)
+        },
+    );
+    engine.register_fn(
+        "readBytes",
+        |api: &mut FsApi, path: Dynamic| -> Result<Blob, Box<EvalAltResult>> {
+            let path = path_arg(&path).map_err(eval_error)?;
+            api.read_bytes(&path).map_err(eval_error)
+        },
+    );
+    engine.register_fn(
+        "writeBytes",
+        |api: &mut FsApi, path: Dynamic, bytes: Blob| -> Result<PathValue, Box<EvalAltResult>> {
+            let path = path_arg(&path).map_err(eval_error)?;
+            api.write_bytes(&path, &bytes).map_err(eval_error)
+        },
+    );
+    engine.register_fn(
+        "hash",
+        |api: &mut FsApi, path: Dynamic| -> Result<String, Box<EvalAltResult>> {
+            let path = path_arg(&path).map_err(eval_error)?;
+            api.hash(&path, "sha256").map_err(eval_error)
+        },
+    );
+    engine.register_fn(
+        "hash",
+        |api: &mut FsApi, path: Dynamic, algorithm: &str| -> Result<String, Box<EvalAltResult>> {
+            let path = path_arg(&path).map_err(eval_error)?;
+            api.hash(&path, algorithm).map_err(eval_error)
         },
     );
     engine.register_fn(
@@ -831,11 +1542,49 @@ fn register_fs(engine: &mut Engine) {
         },
     );
     engine.register_fn(
+        "walk",
+        |api: &mut FsApi, path: Dynamic| -> Result<Array, Box<EvalAltResult>> {
+            let path = path_arg(&path).map_err(eval_error)?;
+            api.walk(&path, None).map_err(eval_error)
+        },
+    );
+    engine.register_fn(
+        "walk",
+        |api: &mut FsApi, path: Dynamic, options: Map| -> Result<Array, Box<EvalAltResult>> {
+            let path = path_arg(&path).map_err(eval_error)?;
+            api.walk(&path, Some(options)).map_err(eval_error)
+        },
+    );
+    engine.register_fn(
+        "glob",
+        |api: &mut FsApi, pattern: &str| -> Result<Array, Box<EvalAltResult>> {
+            api.glob(pattern, None).map_err(eval_error)
+        },
+    );
+    engine.register_fn(
+        "glob",
+        |api: &mut FsApi, pattern: &str, options: Map| -> Result<Array, Box<EvalAltResult>> {
+            api.glob(pattern, Some(options)).map_err(eval_error)
+        },
+    );
+    engine.register_fn(
         "copy",
         |api: &mut FsApi, from: Dynamic, to: Dynamic| -> Result<PathValue, Box<EvalAltResult>> {
             let from = path_arg(&from).map_err(eval_error)?;
             let to = path_arg(&to).map_err(eval_error)?;
-            api.copy(&from, &to).map_err(eval_error)
+            api.copy(&from, &to, None).map_err(eval_error)
+        },
+    );
+    engine.register_fn(
+        "copy",
+        |api: &mut FsApi,
+         from: Dynamic,
+         to: Dynamic,
+         options: Map|
+         -> Result<PathValue, Box<EvalAltResult>> {
+            let from = path_arg(&from).map_err(eval_error)?;
+            let to = path_arg(&to).map_err(eval_error)?;
+            api.copy(&from, &to, Some(options)).map_err(eval_error)
         },
     );
     engine.register_fn(
@@ -843,7 +1592,19 @@ fn register_fs(engine: &mut Engine) {
         |api: &mut FsApi, from: Dynamic, to: Dynamic| -> Result<PathValue, Box<EvalAltResult>> {
             let from = path_arg(&from).map_err(eval_error)?;
             let to = path_arg(&to).map_err(eval_error)?;
-            api.copy_dir(&from, &to).map_err(eval_error)
+            api.copy_dir(&from, &to, None).map_err(eval_error)
+        },
+    );
+    engine.register_fn(
+        "copyDir",
+        |api: &mut FsApi,
+         from: Dynamic,
+         to: Dynamic,
+         options: Map|
+         -> Result<PathValue, Box<EvalAltResult>> {
+            let from = path_arg(&from).map_err(eval_error)?;
+            let to = path_arg(&to).map_err(eval_error)?;
+            api.copy_dir(&from, &to, Some(options)).map_err(eval_error)
         },
     );
     engine.register_fn(
@@ -851,7 +1612,19 @@ fn register_fs(engine: &mut Engine) {
         |api: &mut FsApi, from: Dynamic, to: Dynamic| -> Result<PathValue, Box<EvalAltResult>> {
             let from = path_arg(&from).map_err(eval_error)?;
             let to = path_arg(&to).map_err(eval_error)?;
-            api.move_path(&from, &to).map_err(eval_error)
+            api.move_path(&from, &to, None).map_err(eval_error)
+        },
+    );
+    engine.register_fn(
+        "move",
+        |api: &mut FsApi,
+         from: Dynamic,
+         to: Dynamic,
+         options: Map|
+         -> Result<PathValue, Box<EvalAltResult>> {
+            let from = path_arg(&from).map_err(eval_error)?;
+            let to = path_arg(&to).map_err(eval_error)?;
+            api.move_path(&from, &to, Some(options)).map_err(eval_error)
         },
     );
     engine.register_fn(
@@ -944,6 +1717,7 @@ struct RunOptions {
     hidden: bool,
     new_console: bool,
     env: BTreeMap<String, String>,
+    input: Option<String>,
 }
 
 impl RunOptions {
@@ -953,6 +1727,7 @@ impl RunOptions {
             hidden: true,
             new_console: false,
             env: BTreeMap::new(),
+            input: None,
         };
         if let Some(map) = options {
             if let Some(cwd) = path_option(runtime, &map, "cwd")? {
@@ -960,6 +1735,10 @@ impl RunOptions {
             }
             parsed.hidden = bool_option(&map, "hidden", parsed.hidden)?;
             parsed.new_console = bool_option(&map, "newConsole", false)?;
+            if let Some(value) = map.get("input") {
+                parsed.input =
+                    Some(stringify(value).ok_or_else(|| "选项 input 必须是字符串".to_owned())?);
+            }
             if let Some(value) = map.get("env") {
                 let env = value
                     .clone()
@@ -1002,7 +1781,8 @@ impl ProcApi {
             ));
             return Ok(ProcessValue::dry_run(description));
         }
-        let mut command = Command::new(program);
+        let resolved = crate::launch::resolve_executable(program);
+        let mut command = Command::new(&resolved);
         command.args(args);
         if let Some(cwd) = &options.cwd {
             if !cwd.is_dir() {
@@ -1013,8 +1793,13 @@ impl ProcApi {
         if !options.env.is_empty() {
             command.envs(&options.env);
         }
+        let stdin = if options.input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        };
         command
-            .stdin(Stdio::null())
+            .stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let flags = if options.new_console {
@@ -1030,7 +1815,15 @@ impl ProcApi {
 
         let mut child = command
             .spawn()
-            .map_err(|error| format!("启动进程失败 {program}：{error}"))?;
+            .map_err(|error| format!("启动进程失败 {resolved}：{error}"))?;
+        if let Some(input) = options.input.clone() {
+            if let Some(mut stdin) = child.stdin.take() {
+                std::thread::spawn(move || {
+                    use std::io::Write;
+                    let _ = stdin.write_all(input.as_bytes());
+                });
+            }
+        }
         let pid = child.id();
         let stdout = child
             .stdout
@@ -1356,7 +2149,7 @@ fn register_proc(engine: &mut Engine) {
         "runSync",
         |api: &mut ProcApi, program: &str| -> Result<Map, Box<EvalAltResult>> {
             let options = RunOptions::parse(&api.rt, None).map_err(eval_error)?;
-            api.run_sync(program, &[], &options, None, true)
+            api.run_sync(program, &[], &options, Some(Duration::from_secs(30)), true)
                 .map_err(eval_error)
         },
     );
@@ -1752,6 +2545,101 @@ impl UiApi {
         }
         Ok(resolved)
     }
+
+    fn pick_result(&self, options: Option<Map>, folder: bool) -> Result<Map, String> {
+        let mut picker = platform::PickerOptions {
+            folder,
+            ..Default::default()
+        };
+        if let Some(map) = options {
+            if let Some(value) = map.get("title") {
+                picker.title =
+                    stringify(value).ok_or_else(|| "选项 title 必须是字符串".to_owned())?;
+            }
+            if let Some(value) = map.get("initialDir") {
+                let path = path_arg(value)?;
+                picker.initial_dir = Some(self.rt.resolve(&path));
+            }
+            picker.multiple = bool_option(&map, "multiple", false)?;
+            if let Some(value) = map.get("filters") {
+                let array = value
+                    .clone()
+                    .try_cast::<Array>()
+                    .ok_or_else(|| "选项 filters 必须是数组".to_owned())?;
+                for item in array {
+                    if let Some(pattern) = stringify(&item) {
+                        picker.filters.push((pattern.clone(), pattern));
+                        continue;
+                    }
+                    let map = item
+                        .try_cast::<Map>()
+                        .ok_or_else(|| "filters 项必须是字符串或对象".to_owned())?;
+                    let pattern = map
+                        .get("pattern")
+                        .and_then(stringify)
+                        .ok_or_else(|| "filters 项缺少 pattern".to_owned())?;
+                    let name = map
+                        .get("name")
+                        .and_then(stringify)
+                        .unwrap_or_else(|| pattern.clone());
+                    picker.filters.push((name, pattern));
+                }
+            }
+        }
+
+        let mut result = Map::new();
+        result.insert("dryRun".into(), Dynamic::from(self.rt.dry_run));
+        if self.rt.dry_run {
+            self.rt.log(&format!(
+                "[dry-run] 打开{}选择器（标题：{}）",
+                if folder { "文件夹" } else { "文件" },
+                picker.title
+            ));
+            result.insert("ok".into(), Dynamic::from(false));
+            result.insert("path".into(), Dynamic::from(PathValue(PathBuf::new())));
+            result.insert("paths".into(), Dynamic::from(Array::new()));
+            return Ok(result);
+        }
+
+        let paths = self.rt.paused(|| platform::pick_paths(&picker))?;
+        result.insert("ok".into(), Dynamic::from(!paths.is_empty()));
+        result.insert(
+            "path".into(),
+            Dynamic::from(PathValue(paths.first().cloned().unwrap_or_default())),
+        );
+        result.insert(
+            "paths".into(),
+            Dynamic::from(
+                paths
+                    .into_iter()
+                    .map(|path| Dynamic::from(PathValue(path)))
+                    .collect::<Array>(),
+            ),
+        );
+        Ok(result)
+    }
+
+    fn toast(&self, text: &str, options: Option<Map>) -> Result<(), String> {
+        let mut title = String::from("QuickTools");
+        let mut duration_ms = 5_000i64;
+        if let Some(map) = options {
+            if let Some(value) = map.get("title") {
+                title = stringify(value).ok_or_else(|| "选项 title 必须是字符串".to_owned())?;
+            }
+            duration_ms = int_option(&map, "durationMs", duration_ms)?.clamp(1_000, 30_000);
+        }
+        self.rt.log(&format!("通知：{text}"));
+        if self.rt.dry_run {
+            return Ok(());
+        }
+        let text = text.to_owned();
+        std::thread::spawn(move || {
+            if let Err(error) = platform::toast(&text, &title, duration_ms as u64) {
+                log::warn(&format!("显示通知失败：{error}"));
+            }
+        });
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1949,6 +2837,58 @@ fn register_ui(engine: &mut Engine) {
         },
     );
     engine.register_fn(
+        "toast",
+        |api: &mut UiApi, text: &str| -> Result<(), Box<EvalAltResult>> {
+            api.toast(text, None).map_err(eval_error)
+        },
+    );
+    engine.register_fn(
+        "toast",
+        |api: &mut UiApi, text: &str, options: Map| -> Result<(), Box<EvalAltResult>> {
+            api.toast(text, Some(options)).map_err(eval_error)
+        },
+    );
+    engine.register_fn(
+        "pickFile",
+        |api: &mut UiApi| -> Result<Map, Box<EvalAltResult>> {
+            api.pick_result(None, false).map_err(eval_error)
+        },
+    );
+    engine.register_fn(
+        "pickFile",
+        |api: &mut UiApi, options: Map| -> Result<Map, Box<EvalAltResult>> {
+            api.pick_result(Some(options), false).map_err(eval_error)
+        },
+    );
+    engine.register_fn(
+        "pickFiles",
+        |api: &mut UiApi| -> Result<Map, Box<EvalAltResult>> {
+            let mut options = Map::new();
+            options.insert("multiple".into(), Dynamic::from(true));
+            api.pick_result(Some(options), false).map_err(eval_error)
+        },
+    );
+    engine.register_fn(
+        "pickFiles",
+        |api: &mut UiApi, options: Map| -> Result<Map, Box<EvalAltResult>> {
+            let mut options = options;
+            options.insert("multiple".into(), Dynamic::from(true));
+            api.pick_result(Some(options), false).map_err(eval_error)
+        },
+    );
+    engine.register_fn(
+        "pickFolder",
+        |api: &mut UiApi| -> Result<Map, Box<EvalAltResult>> {
+            api.pick_result(None, true).map_err(eval_error)
+        },
+    );
+    engine.register_fn(
+        "pickFolder",
+        |api: &mut UiApi, options: Map| -> Result<Map, Box<EvalAltResult>> {
+            api.pick_result(Some(options), true).map_err(eval_error)
+        },
+    );
+    engine.register_fn(
         "refresh",
         |api: &mut UiApi, path: Dynamic| -> Result<(), Box<EvalAltResult>> {
             let path = api.path(&path).map_err(eval_error)?;
@@ -2010,8 +2950,11 @@ fn register_path_type(engine: &mut Engine) {
     );
 }
 
-fn build_engine(runtime: Rc<Runtime>) -> Engine {
+fn build_engine(runtime: Rc<Runtime>, import_dir: Option<&Path>) -> Engine {
     let mut engine = Engine::new();
+    if let Some(import_dir) = import_dir.filter(|path| path.is_dir()) {
+        engine.set_module_resolver(FileModuleResolver::new_with_path(import_dir));
+    }
     engine.set_max_operations(MAX_OPERATIONS);
     engine.set_max_call_levels(MAX_CALL_LEVELS);
     engine.set_max_expr_depths(MAX_EXPR_DEPTH, MAX_EXPR_DEPTH);
@@ -2083,6 +3026,9 @@ fn format_script_error(error: &EvalAltResult) -> String {
 pub fn validate_script(spec: &ScriptSpec) -> Result<(), String> {
     let mut engine = Engine::new();
     engine.disable_symbol("eval");
+    if let Some(import_dir) = spec.import_dir.as_deref().filter(|path| path.is_dir()) {
+        engine.set_module_resolver(FileModuleResolver::new_with_path(import_dir));
+    }
     engine
         .compile(&spec.source)
         .map(|_| ())
@@ -2096,6 +3042,9 @@ pub fn run(
     context: &ExecutionContext,
 ) -> Result<(), String> {
     let timeout = (spec.timeout_ms > 0).then(|| Duration::from_millis(spec.timeout_ms));
+    let mut params = spec.params.clone();
+    params.extend(context.params.clone());
+    let params = to_dynamic(params).unwrap_or_else(|_| Dynamic::from(Map::new()));
     let runtime = Rc::new(Runtime {
         invocation: invocation.clone(),
         host: context.host.clone(),
@@ -2103,6 +3052,9 @@ pub fn run(
         mode: spec.mode,
         origin: spec.origin.clone(),
         timeout: timeout.map(|limit| Rc::new(TimeoutClock::new(limit))),
+        params,
+        command_id: spec.command_id.clone(),
+        command_title: spec.command_title.clone(),
     });
 
     log::info(&format!(
@@ -2113,7 +3065,7 @@ pub fn run(
         context.dry_run
     ));
 
-    let engine = build_engine(runtime.clone());
+    let engine = build_engine(runtime.clone(), spec.import_dir.as_deref());
     let mut scope = Scope::new();
     scope.push_dynamic(
         "system",
@@ -2201,6 +3153,11 @@ mod tests {
             mode,
             timeout_ms,
             error_ui: ErrorUi::Log,
+            source_path: None,
+            import_dir: None,
+            params: BTreeMap::new(),
+            command_id: String::from("test"),
+            command_title: String::from("test"),
         }
     }
 
@@ -2217,6 +3174,30 @@ mod tests {
         };
         let context = ExecutionContext::new(false, host);
         run(&spec(source, mode, 3_000), &invocation, &context).map(|_| ())
+    }
+
+    #[test]
+    fn path_comparisons_normalize_separators() {
+        assert!(same_path(
+            Path::new(r"D:\x\a.txt"),
+            Path::new(r"d:\X\A.TXT")
+        ));
+        assert!(path_is_within(
+            Path::new(r"D:\x\tree/inner"),
+            Path::new(r"D:\x\tree")
+        ));
+        assert!(path_is_within(
+            Path::new(r"D:\x\tree\sub\..\inner"),
+            Path::new(r"D:\x\tree")
+        ));
+        assert!(!path_is_within(
+            Path::new(r"D:\x\tree-copy"),
+            Path::new(r"D:\x\tree")
+        ));
+        assert!(!path_is_within(
+            Path::new(r"D:\x\a.txt"),
+            Path::new(r"D:\x\a.txt")
+        ));
     }
 
     #[test]
@@ -2584,6 +3565,275 @@ mod tests {
         )
         .expect_err("should reject conflicting flags");
         assert!(error.contains("password"), "{error}");
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn text_encodings_and_bytes_round_trip() {
+        let base = test_base("encoding");
+        let host = Rc::new(MockHost {
+            renames: RefCell::new(Vec::new()),
+            copied: RefCell::new(Vec::new()),
+        });
+        let source = r#"
+            fs.writeText("bom.txt", "hi", #{ encoding: "utf8bom" });
+            if fs.readText("bom.txt") != "hi" { throw "auto utf8 bom"; }
+            if fs.readText("bom.txt", #{ encoding: "utf8bom" }) != "hi" { throw "utf8bom"; }
+            let bytes = fs.readBytes("bom.txt");
+            if bytes.len != 5 { throw "bom length: " + bytes.len; }
+
+            fs.writeText("le.txt", "abc", #{ encoding: "utf16le" });
+            if fs.readText("le.txt") != "abc" { throw "auto utf16le"; }
+            let le_bytes = fs.readBytes("le.txt");
+            if le_bytes.len != 8 { throw "utf16le length"; }
+
+            fs.writeText("be.txt", "abc", #{ encoding: "utf16be" });
+            if fs.readText("be.txt", #{ encoding: "utf16be" }) != "abc" { throw "utf16be"; }
+
+            fs.writeText("ansi.txt", "abc", #{ encoding: "ansi" });
+            if fs.readText("ansi.txt", #{ encoding: "ansi" }) != "abc" { throw "ansi"; }
+
+            fs.writeBytes("copy.bin", bytes);
+            let copied_bytes = fs.readBytes("copy.bin");
+            if copied_bytes.len != 5 { throw "bytes copy"; }
+
+            let failed = false;
+            try { fs.writeText("bad.txt", "x", #{ encoding: "nope" }); } catch (err) { failed = true; }
+            if !failed { throw "unknown encoding must fail"; }
+        "#;
+        run_script(source, ScriptMode::Background, &base, host).expect("script succeeds");
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn hashes_match_known_digests() {
+        let base = test_base("hash");
+        let host = Rc::new(MockHost {
+            renames: RefCell::new(Vec::new()),
+            copied: RefCell::new(Vec::new()),
+        });
+        let source = r#"
+            fs.writeText("abc.txt", "abc");
+            let sha256 = fs.hash("abc.txt");
+            if sha256 != "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" {
+                throw "sha256: " + sha256;
+            }
+            if fs.hash("abc.txt", "SHA-256") != sha256 { throw "sha256 alias"; }
+            let sha512 = fs.hash("abc.txt", "sha512");
+            if sha512.len != 128 { throw "sha512 length: " + sha512.len; }
+            let failed = false;
+            try { fs.hash("abc.txt", "md5"); } catch (err) { failed = true; }
+            if !failed { throw "unsupported algorithm must fail"; }
+        "#;
+        run_script(source, ScriptMode::Background, &base, host).expect("script succeeds");
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn walk_and_glob_filter_entries() {
+        let base = test_base("walk");
+        let host = Rc::new(MockHost {
+            renames: RefCell::new(Vec::new()),
+            copied: RefCell::new(Vec::new()),
+        });
+        let source = r#"
+            fs.mkdir("logs/deep");
+            fs.writeText("root.txt", "r");
+            fs.writeText("logs/a.log", "a");
+            fs.writeText("logs/deep/b.log", "b");
+
+            let files = fs.walk(".", #{ includeDirs: false });
+            if files.len != 3 { throw "walk files: " + files.len; }
+            let dirs = fs.walk(".", #{ includeFiles: false });
+            if dirs.len != 2 { throw "walk dirs: " + dirs.len; }
+            let shallow = fs.walk(".", #{ maxDepth: 0, includeFiles: false });
+            if shallow.len != 1 { throw "shallow dirs: " + shallow.len; }
+
+            let logs = fs.glob("**/*.log");
+            if logs.len != 2 { throw "glob logs: " + logs.len; }
+            let top = fs.glob("*.txt");
+            if top.len != 1 { throw "glob top: " + top.len; }
+            let none = fs.glob("*.md");
+            if none.len != 0 { throw "glob none: " + none.len; }
+        "#;
+        run_script(source, ScriptMode::Background, &base, host).expect("script succeeds");
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn copy_conflicts_and_recursive_guards() {
+        let base = test_base("conflict");
+        let host = Rc::new(MockHost {
+            renames: RefCell::new(Vec::new()),
+            copied: RefCell::new(Vec::new()),
+        });
+        let source = r#"
+            fs.writeText("src.txt", "src");
+            fs.writeText("dst.txt", "dst");
+            let failed = false;
+            try { fs.copy("src.txt", "dst.txt"); } catch (err) { failed = true; }
+            if !failed { throw "default conflict policy must fail"; }
+            if fs.readText("dst.txt") != "dst" { throw "failed copy changed target"; }
+            fs.copy("src.txt", "dst.txt", #{ conflict: "overwrite" });
+            if fs.readText("dst.txt") != "src" { throw "overwrite"; }
+            let renamed = fs.copy("src.txt", "dst.txt", #{ conflict: "rename" });
+            if renamed.name == "dst.txt" { throw "rename kept original name"; }
+            if fs.readText(renamed) != "src" { throw "rename content"; }
+            let same = false;
+            try { fs.copy("src.txt", "src.txt", #{ conflict: "overwrite" }); } catch (err) { same = true; }
+            if !same { throw "same-path copy must fail"; }
+            if fs.readText("src.txt") != "src" { throw "same-path copy damaged source"; }
+            fs.mkdir("tree/inner");
+            fs.writeText("tree/file.txt", "f");
+            let recursive = false;
+            try { fs.copyDir("tree", "tree/inner", #{ conflict: "overwrite" }); } catch (err) { recursive = true; }
+            if !recursive { throw "copying a folder into itself must fail"; }
+            let moving = false;
+            try { fs.move("tree", "tree/inner", #{ conflict: "overwrite" }); } catch (err) { moving = true; }
+            if !moving { throw "moving a folder into itself must fail"; }
+            fs.copyDir("tree", "tree-copy");
+            if !fs.exists("tree-copy/file.txt") { throw "copyDir"; }
+            fs.move("tree-copy/file.txt", "moved.txt");
+            if !fs.exists("moved.txt") { throw "move"; }
+        "#;
+        run_script(source, ScriptMode::Background, &base, host).expect("script succeeds");
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn json_params_and_command_context_are_exposed() {
+        let base = test_base("params");
+        let host = Rc::new(MockHost {
+            renames: RefCell::new(Vec::new()),
+            copied: RefCell::new(Vec::new()),
+        });
+        let invocation = Invocation {
+            scope: Scope::Background,
+            base_dir: Some(base.clone()),
+            selected: Vec::new(),
+        };
+        let mut spec = spec(
+            r#"
+                if system.params.a != "ctx" { throw "param a: " + system.params.a; }
+                if system.params.onlySpec != 1 { throw "onlySpec"; }
+                if system.params.b != 2 { throw "param b: " + system.params.b; }
+                if system.commandId != "cmd-id" { throw "commandId"; }
+                if system.commandTitle != "命令标题" { throw "commandTitle"; }
+
+                let data = system.jsonParse("{\"name\":\"demo\",\"count\":2}");
+                if data.name != "demo" { throw "json name"; }
+                if data.count != 2 { throw "json count"; }
+                let encoded = system.jsonStringify(#{ a: 1, b: "x" });
+                let back = system.jsonParse(encoded);
+                if back.a != 1 || back.b != "x" { throw "json round trip"; }
+                let pretty = system.jsonStringify(#{ a: 1 }, true);
+                if !pretty.contains("\n") { throw "pretty"; }
+            "#,
+            ScriptMode::Background,
+            3_000,
+        );
+        spec.params
+            .insert("a".into(), serde_json::Value::String("spec".to_owned()));
+        spec.params
+            .insert("onlySpec".into(), serde_json::Value::from(1));
+        spec.command_id = "cmd-id".to_owned();
+        spec.command_title = "命令标题".to_owned();
+
+        let mut overrides = BTreeMap::new();
+        overrides.insert("a".into(), serde_json::Value::String("ctx".to_owned()));
+        overrides.insert("b".into(), serde_json::Value::from(2));
+        let context = ExecutionContext::new(false, host).with_params(overrides);
+        run(&spec, &invocation, &context).expect("script succeeds");
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn dry_run_pickers_and_toast_do_not_open_ui() {
+        let base = test_base("picker-dry");
+        let host = Rc::new(MockHost {
+            renames: RefCell::new(Vec::new()),
+            copied: RefCell::new(Vec::new()),
+        });
+        let invocation = Invocation {
+            scope: Scope::Background,
+            base_dir: Some(base.clone()),
+            selected: Vec::new(),
+        };
+        let context = ExecutionContext::new(true, host);
+        let source = r#"
+            let file = ui.pickFile(#{ title: "选择文件", filters: ["*.txt", #{ name: "日志", pattern: "*.log" }] });
+            if file.ok { throw "pickFile ok"; }
+            if !file.dryRun { throw "pickFile dryRun"; }
+            if file.paths.len != 0 { throw "pickFile paths"; }
+            let folder = ui.pickFolder();
+            if folder.ok { throw "pickFolder ok"; }
+            let many = ui.pickFiles(#{ multiple: true });
+            if many.ok { throw "pickFiles ok"; }
+            ui.toast("测试通知", #{ title: "标题", durationMs: 1000 });
+            let bad = false;
+            try { ui.pickFile(#{ filters: [42] }); } catch (err) { bad = true; }
+            if !bad { throw "invalid filter must fail"; }
+        "#;
+        run(
+            &spec(source, ScriptMode::Background, 3_000),
+            &invocation,
+            &context,
+        )
+        .expect("dry run succeeds");
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn scripts_can_import_modules() {
+        let base = test_base("import");
+        std::fs::write(
+            base.join("helper.rhai"),
+            r#"fn shout(text) { text + "!" }
+fn twice(value) { value * 2 }
+"#,
+        )
+        .expect("create module");
+        let host = Rc::new(MockHost {
+            renames: RefCell::new(Vec::new()),
+            copied: RefCell::new(Vec::new()),
+        });
+        let invocation = Invocation {
+            scope: Scope::Background,
+            base_dir: Some(base.clone()),
+            selected: Vec::new(),
+        };
+        let context = ExecutionContext::new(false, host);
+        let mut spec = spec(
+            r#"
+                import "helper" as h;
+                if h::shout("hi") != "hi!" { throw "shout: " + h::shout("hi"); }
+                if h::twice(3) != 6 { throw "twice"; }
+            "#,
+            ScriptMode::Background,
+            3_000,
+        );
+        spec.import_dir = Some(base.clone());
+        run(&spec, &invocation, &context).expect("script succeeds");
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn process_input_is_written_to_stdin() {
+        let base = test_base("process-input");
+        let host = Rc::new(MockHost {
+            renames: RefCell::new(Vec::new()),
+            copied: RefCell::new(Vec::new()),
+        });
+        let source = r#"
+            let result = proc.runSync(
+                "cmd.exe",
+                ["/C", "findstr", "."],
+                #{ input: "hello-stdin", timeoutMs: 10000 }
+            );
+            if result.code != 0 { throw "exit code " + result.code; }
+            if !result.stdout.contains("hello-stdin") { throw "stdin: " + result.stdout; }
+        "#;
+        run_script(source, ScriptMode::Background, &base, host).expect("script succeeds");
         std::fs::remove_dir_all(&base).expect("cleanup");
     }
 }

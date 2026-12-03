@@ -11,13 +11,13 @@ QuickTools 是一个由配置驱动的 Windows 11 资源管理器右键菜单扩
 ## 功能特性
 
 - **原生 Windows 11 菜单集成**：带包标识的 MSIX + COM `IExplorerCommand`，出现在文件夹、文件夹空白处、驱动器根目录；文件上是否出现由命令的作用域和扩展名过滤决定。没有常驻服务或托盘程序，菜单打开时才由系统 COM 代理加载。
-- **配置驱动，改完即生效**：每次打开菜单都会重新读取 `commands.json`，新增/删除/修改命令不需要重新打包或重启资源管理器。
+- **配置驱动，改完即生效**：每次打开菜单都会重新读取 `commands.json`（按修改时间和大小缓存），新增/删除/修改命令不需要重新打包或重启资源管理器。
 - **两种动作类型**：启动程序（`run`）和执行 Rhai 脚本（`script`）。可使用脚本实现复杂的功能。
-- **启动程序**：支持 PATH / App Paths 查找、绝对路径、参数占位符（`{path}`、`{file}`、`{fileName}` 等）；`elevated: true` 通过 UAC 提权，并自动在图标上合成系统盾牌。
-- **按位置和文件类型显示**：`scopes` 支持 `directory`、`background`、`drive`、`file`、`multiple`；`extensions` 可按扩展名过滤，例如只在 `.ps1` 文件上显示。
-- **Rhai 脚本**：提供 `system`、`fs`、`proc`、`ui` 四组内置对象，可读写文件、复制/移动/删除/回收、读取文件元数据、访问系统已知文件夹、启动进程、提权、调用其他软件注册的 Shell 动词、读写文本和文件剪贴板、弹出自绘对话框、在 Explorer 中选中项目；支持 inline / background 两种运行模式、超时和错误提示策略。
+- **启动程序**：支持 PATH / App Paths 查找、绝对路径、参数占位符（`{path}`、`{file}`、`{fileName}`、`{stem}`、`{extension}`、`{count}`、`{files}` 等）；多选时 `{files}` 可作为独立参数传给程序；`elevated: true` 通过 UAC 提权并自动合成系统盾牌，`errorUi: "dialog"` 可在启动失败时弹窗。
+- **按位置、文件类型和运行条件显示**：`scopes` 支持 `directory`、`background`、`drive`、`file`、`multiple`；`extensions` 可按扩展名过滤（多选时要求每个文件都匹配）；`requiresProgram` / `requiresEnv` / `requiresPath` 可让命令只在满足条件时出现；`group` 可把相关命令收进二级子菜单。
+- **Rhai 脚本**：提供 `system`、`fs`、`proc`、`ui` 四组内置对象，可读写文本/二进制文件（支持 UTF-8、UTF-16、ANSI 编码）、计算 SHA-256/SHA-512、遍历目录和通配符查找、解析/生成 JSON、复制/移动/删除/回收（支持冲突策略）、访问系统已知文件夹、启动进程并向 stdin 写入输入、提权、调用其他软件注册的 Shell 动词、读写剪贴板、文件/文件夹选择器、系统通知、自绘对话框、在 Explorer 中选中项目；支持 inline / background 模式、超时、错误提示策略、脚本导入和命令参数。
 - **Explorer 深度集成**：`fs.newFolder` 创建目录后，`ui.beginRename` 可复用当前 Explorer 视图进入内联重命名；脚本还能选中、定位、刷新视图。
-- **可调试**：附带 `QuickToolsLauncher.exe`，支持 `--list`、`--check-config` 和 `--dry-run`；运行日志写入 `%LOCALAPPDATA%\QuickTools\logs\shell.log`。
+- **可调试**：附带 `QuickToolsLauncher.exe`，支持 `--list [--json]`、`--check-config`、`--check-icons`、`--param`、`--open-config`、`--open-log` 和 `--dry-run`；运行日志写入 `%LOCALAPPDATA%\QuickTools\logs\shell.log`，并按大小自动轮转。
 - **安装即用**：installer ZIP 内置证书校验与一次 UAC 信任流程，更新时自动清理旧证书；Release 提供 `SHA256SUMS.txt` 校验下载文件。
 
 ## 使用场景
@@ -73,7 +73,7 @@ QuickTools 是一个由配置驱动的 Windows 11 资源管理器右键菜单扩
 
 ### 功能边界
 
-- 菜单结构是「快捷工具」一级加命令列表，不支持多层嵌套子菜单。
+- 菜单结构是「快捷工具」一级加命令列表；可以用 `group` 收进一层二级子菜单，不支持更深层级或自定义树形结构。
 - Windows 11 按 MSIX 包分组，无法把同一个包里的某一条命令单独提升为一级菜单项；需要独立一级项时必须拆成另一个 MSIX 包。
 - 配置和脚本只保存在本机当前用户目录，不提供云同步；多机使用请自行复制配置。
 - QuickTools 只负责菜单入口和命令执行，不替代文件管理器、启动器或热键工具。
@@ -117,6 +117,7 @@ quick-tools/
 ├─ crates/shell-ext/    cdylib，COM 服务器：根命令 + 子命令 + 枚举器 + 类工厂
 ├─ crates/launcher/     命令行测试工具，同时作为 MSIX 的 FullTrust 入口
 ├─ docs/commands.md     配置、内置对象、脚本语法与案例（同时打包进 MSIX）
+├─ docs/commands.schema.json  commands.json 的 JSON Schema（同时打包进 MSIX）
 ├─ docs/images/         README 界面截图
 ├─ packaging/           MSIX 清单、图标、构建/安装/卸载/证书脚本、installer ZIP 生成
 └─ LICENSE              MIT 许可证
@@ -137,11 +138,14 @@ quick-tools/
   如果当前视图不能复用（例如右键点在文件夹图标上，新文件夹在选中文件夹内部），
   则回退到 `SHOpenFolderAndSelectItems(..., OFASI_EDIT)`。
 - 启动程序的命令在后台线程执行，避免阻塞右键菜单。
-- 子命令的 `GetState` 根据作用域和 `extensions` 扩展名过滤返回
-  `ECS_ENABLED` / `ECS_HIDDEN`，所以同一个子菜单可以安全地出现在多种右键位置；
-  根菜单只在至少有一条命令适用时出现（文件和文件夹右键均可用）。
-- `run` 命令的参数支持 `{path}`（当前目录）、`{file}`（选中项完整路径）、
-  `{fileName}`（选中项名称）等占位符。
+- 子命令的 `GetState` 根据作用域、`extensions` 和 `requiresProgram` / `requiresEnv` /
+  `requiresPath` 过滤返回 `ECS_ENABLED` / `ECS_HIDDEN`，所以同一个子菜单可以安全地出现在多种右键位置；
+  根菜单只在至少有一条命令适用时出现。`group` 相同的命令由 `ECF_HASSUBCOMMANDS`
+  收进一层二级子菜单。
+- 配置按修改时间和大小缓存；同一次菜单枚举中复用配置与选中项路径解析结果，避免重复 IO。
+- `run` 命令的参数和菜单标题支持 `{path}`（当前目录）、`{file}`（选中项完整路径）、
+  `{fileName}`、`{stem}`、`{extension}`、`{count}`、`{files}` 等占位符。替换是单遍的，
+  插入的路径内容不会被再次当作模板展开。
 - 需要提权的 `run` 命令（`elevated: true`）会在 `GetIcon` 中把系统 UAC 盾牌合成到图标右下角，
   结果缓存在 `%LOCALAPPDATA%\QuickTools\icon-cache`。Windows 11 新菜单不会替第三方
   子命令绘制 `ECF_HASLUASHIELD` 盾牌，因此直接画进图标本身。
@@ -178,13 +182,14 @@ cd quick-tools
 1. 生成图标（`packaging\Assets`）；
 2. 以静态 CRT 编译 `target\release\QuickToolsShell.dll` 和 `QuickToolsLauncher.exe`；
 3. 组装 `packaging\layout` 并打包为 `packaging\out\QuickTools_<版本>_x64.msix`；
-   `docs\commands.md` 和 `LICENSE` 会一并放入安装包；
+   `docs\commands.md`、`docs\commands.schema.json` 和 `LICENSE` 会一并放入安装包；
 4. 首次构建时在当前用户 `Cert:\CurrentUser\My` 创建自签名代码签名证书
    `CN=Wumian QuickTools`（10 年），导出公钥到 `packaging\certs\QuickTools.cer`，并签名 MSIX；
    后续本地构建会复用同一张证书，避免反复信任新证书；
 5. 生成 `packaging\out\QuickTools_<版本>_x64_installer.zip`，内含 MSIX、证书、
-   安装/卸载脚本、证书辅助脚本、`INSTALL.txt`、`commands.md` 和 `LICENSE`；
-6. 生成 `packaging\out\SHA256SUMS.txt`，记录 MSIX、installer ZIP 和证书的 SHA256。
+   安装/卸载脚本、证书辅助脚本、`INSTALL.txt`、`commands.md`、`commands.schema.json`、
+   `LICENSE`，以及 bundle 内部的 `SHA256SUMS.txt`（记录 MSIX 和证书）；
+6. 生成 `packaging\out\SHA256SUMS.txt`，记录 installer ZIP 的 SHA256。
 
 私钥只保存在当前用户的证书存储中，仓库里没有 PFX，也没有密码。
 
@@ -213,7 +218,7 @@ GitHub Actions 会在 `windows-latest` 上执行同一套构建脚本，上传 i
    （AppX 部署只检查本机证书库；只信任这一张自签名证书，不是根 CA）；
 3. 用 `Add-AppxPackage` 安装 MSIX；
 4. 如果 `%LOCALAPPDATA%\QuickTools\commands.json` 不存在，写入默认示例配置（即上文“默认菜单（示例）”）；
-5. 把安装包内的 `commands.md` 复制到 `%LOCALAPPDATA%\QuickTools\commands.md`；
+5. 把安装包内的 `commands.md` 和 `commands.schema.json` 复制到 `%LOCALAPPDATA%\QuickTools\`；
 6. 为该包写入“显示在主菜单”的逐扩展偏好（只在值不存在时写入，尊重之后的手动设置）；
 7. 安装成功后清理旧版本遗留在当前用户 `TrustedPeople` 中的 QuickTools 证书，并记录本次证书状态。
 
@@ -224,8 +229,8 @@ GitHub Actions 会在 `windows-latest` 上执行同一套构建脚本，上传 i
 本地构建后也可以直接运行 `.\packaging\install.ps1`：脚本会在 `packaging\out` 中找到 MSIX，
 并自动完成同样的证书处理。无需手动下载或导入证书。
 
-Release 页面同时提供 `SHA256SUMS.txt`，可用于核对下载的 installer ZIP；解压后也可以用它
-核对 ZIP 内的 MSIX 和证书。请只从本项目的官方 GitHub Releases 下载，不要使用来源不明的
+Release 页面同时提供 `SHA256SUMS.txt`，可用于核对下载的 installer ZIP；解压后也可以用包内的
+`SHA256SUMS.txt` 核对 MSIX 和证书。请只从本项目的官方 GitHub Releases 下载，不要使用来源不明的
 重新打包版本。
 
 ### 从源码构建（推荐给安全敏感用户）
@@ -315,9 +320,13 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -RestartExplorer
 | 字段 | 说明 |
 | --- | --- |
 | `id` | 唯一标识。重复的 `id` 会覆盖前一条命令 |
-| `title` | 子菜单显示文字 |
+| `title` | 子菜单显示文字，支持 `{path}`、`{file}`、`{count}` 等占位符 |
+| `description` | 鼠标悬停提示（tooltip），支持与 `title` 相同的占位符 |
 | `icon` | `可执行文件名`、`绝对路径` 或 `dll,索引`（如 `shell32.dll,3`）。为空时使用 QuickTools 自身图标。应用执行别名（如 Windows Terminal 的 `wt.exe`）会解析到真正的程序，显示其原生图标 |
 | `scopes` | `directory`、`background`、`drive`、`file`、`multiple`；缺省为前三个 |
+| `extensions` | 只对匹配扩展名的文件显示；多选时要求每个选中项都匹配 |
+| `group` | 相同 `group` 的命令收进同一个二级子菜单 |
+| `requiresProgram` / `requiresEnv` / `requiresPath` | 运行条件；不满足时该命令从菜单中隐藏 |
 | `order` | 排序，越小越靠前 |
 | `action` | `run` / `script`，见下方和完整手册 |
 
@@ -346,6 +355,12 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -RestartExplorer
 { "type": "script", "mode": "background", "file": "scripts/new-project.rhai", "errorUi": "dialog" }
 ```
 
+脚本文件可以使用 `import` 导入同目录下的模块；也可以通过 `params` 接收配置参数，在脚本中用 `system.params` 读取：
+
+```json
+{ "type": "script", "file": "scripts/new-project.rhai", "params": { "template": "vanilla" } }
+```
+
 配置在每次打开右键菜单时重新读取，改完保存即可，无需重启资源管理器。脚本文件也在加载配置时读取。
 JSON 写错时菜单回退到内置默认配置，警告写入日志。
 
@@ -355,10 +370,10 @@ JSON 写错时菜单回退到内置默认配置，警告写入日志。
 
 | 对象 | 用途 |
 | --- | --- |
-| `system` | 当前目录、选中项、系统已知文件夹、环境变量、日志、版本 |
-| `fs` | 新建/读写/复制/移动/删除/回收文件与目录、文件元数据 |
-| `proc` | 查找程序、异步/同步进程、管理员启动、打开文件或 URL、调用 Shell 动词 |
-| `ui` | 内联重命名、选中、文本/文件剪贴板、提示框、输入框、刷新 |
+| `system` | 当前目录、选中项、命令 id/标题/参数、系统已知文件夹、环境变量、JSON、日志、版本 |
+| `fs` | 新建/读写/复制/移动/删除/回收文件与目录、遍历/通配符、文本编码、SHA-256/SHA-512、文件元数据 |
+| `proc` | 查找程序、异步/同步进程、stdin 输入、管理员启动、打开文件或 URL、调用 Shell 动词 |
+| `ui` | 内联重命名、选中、文本/文件剪贴板、文件/文件夹选择器、系统通知、提示框、输入框、刷新 |
 
 例如，在后台模式创建项目并打开 VS Code：
 
@@ -389,14 +404,25 @@ JSON 写错时菜单回退到内置默认配置，警告写入日志。
 ## 命令行测试
 
 ```powershell
-# 查看实际加载的配置、命令和动作类型
+# 查看实际加载的配置、命令和动作类型（--json 输出完整字段）
 .\target\release\QuickToolsLauncher.exe --list
+.\target\release\QuickToolsLauncher.exe --list --json
 
-# 校验 JSON 与所有脚本的语法
-.\target\release\QuickToolsLauncher.exe --check-config
+# 校验 JSON 与所有脚本的语法，并检查图标来源
+.\target\release\QuickToolsLauncher.exe --check-config --check-icons
 
 # 只展开参数并打印，不真正执行（脚本中的写入/进程/UI 也会跳过）
 .\target\release\QuickToolsLauncher.exe --command claude --path "D:\workspace" --dry-run
+
+# 给命令传参数，脚本中通过 system.params 读取
+.\target\release\QuickToolsLauncher.exe --command new-project --path "D:\workspace" --param name=demo --dry-run
+
+# 使用指定的配置文件
+.\target\release\QuickToolsLauncher.exe --config "D:\test\commands.json" --list
+
+# 打开配置或日志
+.\target\release\QuickToolsLauncher.exe --open-config
+.\target\release\QuickToolsLauncher.exe --open-log
 
 # 真正创建文件夹（会像右键菜单一样尝试进入重命名）
 .\target\release\QuickToolsLauncher.exe --command new-folder --path "D:\workspace\somewhere"
@@ -485,7 +511,7 @@ Windows 11 26H2 按包分组，一个包里有多条命令时无法只把其中�
 **没安装 Windows Terminal、PowerShell 7 或 Claude 会怎样？**
 
 只影响对应的示例命令：该命令会执行失败并写入日志，其他命令不受影响。安装相应程序，
-或编辑/删除该示例命令即可。
+或编辑/删除该示例命令即可。也可以给命令加上 `requiresProgram`，让它在程序不存在时直接从菜单隐藏。
 
 **更新时会重复安装证书吗？**
 

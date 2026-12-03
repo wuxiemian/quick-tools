@@ -6,8 +6,11 @@
 
 use quicktools_core::config::{Action, Scope};
 use quicktools_core::{
-    ensure_config_file, load_config, ExecutionContext, HeadlessHost, Invocation,
+    config_dir, ensure_config_file, load_config, CommandSpec, ExecutionContext, HeadlessHost,
+    Invocation,
 };
+use serde_json::json;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -16,17 +19,22 @@ fn usage() {
         "QuickTools 命令行测试工具\n\
          \n\
          用法：\n\
-         QuickToolsLauncher --list\n\
-         QuickToolsLauncher --check-config\n\
+         QuickToolsLauncher --list [--json]\n\
+         QuickToolsLauncher --check-config [--check-icons]\n\
+         QuickToolsLauncher --check-icons\n\
          QuickToolsLauncher --init-config\n\
-         QuickToolsLauncher --command <id> [--path <目录>] [--scope directory|background|drive|file|multiple] [--dry-run]\n\
+         QuickToolsLauncher --open-config\n\
+         QuickToolsLauncher --open-log\n\
+         QuickToolsLauncher --version\n\
+         QuickToolsLauncher --command <id> [--path <目录>] [--scope directory|background|drive|file|multiple] [--param key=value]... [--dry-run]\n\
+         \n\
+         全局选项：--config <文件> 使用指定的配置文件\n\
          \n\
          示例：\n\
          QuickToolsLauncher --list\n\
-         QuickToolsLauncher --check-config\n\
+         QuickToolsLauncher --check-config --check-icons\n\
          QuickToolsLauncher --command new-folder --path D:\\workspace --dry-run\n\
-         QuickToolsLauncher --command claude --path D:\\workspace --dry-run\n\
-         QuickToolsLauncher --command terminal-admin --path D:\\workspace --dry-run"
+         QuickToolsLauncher --command claude --path D:\\workspace --dry-run"
     );
 }
 
@@ -38,6 +46,87 @@ fn scope_for_path(path: &Path) -> Scope {
     } else {
         Scope::Directory
     }
+}
+
+fn scope_name(scope: Scope) -> &'static str {
+    match scope {
+        Scope::Directory => "directory",
+        Scope::Background => "background",
+        Scope::Drive => "drive",
+        Scope::File => "file",
+        Scope::Multiple => "multiple",
+    }
+}
+
+fn error_ui_name(error_ui: quicktools_core::ErrorUi) -> &'static str {
+    match error_ui {
+        quicktools_core::ErrorUi::Log => "log",
+        quicktools_core::ErrorUi::Dialog => "dialog",
+    }
+}
+
+fn action_json(command: &CommandSpec) -> serde_json::Value {
+    match &command.action {
+        Action::Run {
+            executable,
+            arguments,
+            elevated,
+            error_ui,
+        } => json!({
+            "type": "run",
+            "executable": executable,
+            "arguments": arguments,
+            "elevated": elevated,
+            "errorUi": error_ui_name(*error_ui),
+        }),
+        Action::Script(script) => json!({
+            "type": "script",
+            "mode": script.mode.as_str(),
+            "timeoutMs": script.timeout_ms,
+            "origin": script.origin,
+            "errorUi": error_ui_name(script.error_ui),
+            "params": script.params,
+        }),
+    }
+}
+
+fn check_icon(icon: &str) -> Result<(), String> {
+    let raw = icon.trim();
+    if raw.is_empty() {
+        return Ok(());
+    }
+    let file = match raw.rsplit_once(',') {
+        Some((file, index)) if index.trim().parse::<i32>().is_ok() => file.trim(),
+        _ => raw,
+    };
+    let path = Path::new(file);
+    if path.is_absolute() || path.components().count() > 1 {
+        return if path.is_file() {
+            Ok(())
+        } else {
+            Err(format!("图标文件不存在：{}", path.display()))
+        };
+    }
+    if quicktools_core::launch::which(file).is_some() {
+        return Ok(());
+    }
+    if path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("dll"))
+    {
+        // System DLLs such as shell32.dll are resolved by the shell from the
+        // system directory, not from PATH.
+        return Ok(());
+    }
+    Err(format!("无法解析图标来源：{file}（将显示默认图标）"))
+}
+
+fn open_with_shell(path: &Path) -> Result<(), String> {
+    std::process::Command::new("explorer.exe")
+        .arg(path)
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("无法打开 {}：{error}", path.display()))
 }
 
 fn main() {
@@ -64,9 +153,14 @@ fn main() {
     let mut list = false;
     let mut check = false;
     let mut init = false;
+    let mut check_icons = false;
+    let mut open_config = false;
+    let mut open_log = false;
+    let mut as_json = false;
     let mut command_id: Option<String> = None;
     let mut path: Option<PathBuf> = None;
     let mut scope: Option<Scope> = None;
+    let mut params: BTreeMap<String, serde_json::Value> = BTreeMap::new();
 
     let mut index = 0;
     while index < args.len() {
@@ -75,7 +169,42 @@ fn main() {
             "--dry-run" => dry_run = true,
             "--list" => list = true,
             "--check-config" => check = true,
+            "--check-icons" => check_icons = true,
             "--init-config" => init = true,
+            "--open-config" => open_config = true,
+            "--open-log" => open_log = true,
+            "--json" => as_json = true,
+            "--version" => {
+                println!("QuickToolsLauncher {}", env!("CARGO_PKG_VERSION"));
+                return;
+            }
+            "--config" => {
+                index += 1;
+                let Some(value) = args.get(index) else {
+                    eprintln!("--config 缺少文件路径");
+                    std::process::exit(2);
+                };
+                std::env::set_var("QUICKTOOLS_CONFIG_FILE", value);
+            }
+            "--param" => {
+                index += 1;
+                let Some(value) = args.get(index) else {
+                    eprintln!("--param 缺少 key=value");
+                    std::process::exit(2);
+                };
+                let Some((key, value)) = value.split_once('=') else {
+                    eprintln!("--param 必须使用 key=value 格式：{value}");
+                    std::process::exit(2);
+                };
+                if key.trim().is_empty() {
+                    eprintln!("--param 的键不能为空");
+                    std::process::exit(2);
+                }
+                params.insert(
+                    key.trim().to_owned(),
+                    serde_json::Value::String(value.to_owned()),
+                );
+            }
             "--command" => {
                 index += 1;
                 command_id = args.get(index).cloned();
@@ -101,6 +230,33 @@ fn main() {
         index += 1;
     }
 
+    if open_config {
+        let path = ensure_config_file();
+        if let Err(error) = open_with_shell(&path) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if open_log {
+        let path = config_dir().join("logs").join("shell.log");
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Err(error) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            eprintln!("无法创建日志文件：{error}");
+            std::process::exit(1);
+        }
+        if let Err(error) = open_with_shell(&path) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if init {
         let path = ensure_config_file();
         println!("命令配置：{}", path.display());
@@ -112,8 +268,28 @@ fn main() {
         eprintln!("[警告] {warning}");
     }
 
+    let mut failed = false;
+
+    if check_icons {
+        for command in &config.commands {
+            match check_icon(&command.icon) {
+                Ok(()) => println!("[图标] {}  {}", command.id, command.icon),
+                Err(error) => {
+                    failed = true;
+                    eprintln!("[图标缺失] {}：{error}", command.id);
+                }
+            }
+        }
+        if !list && !check {
+            if failed {
+                std::process::exit(1);
+            }
+            return;
+        }
+    }
+
     if check {
-        let mut failed = config.warnings.iter().any(|warning| {
+        failed |= config.warnings.iter().any(|warning| {
             warning.starts_with("解析命令配置失败") || warning.starts_with("读取命令配置失败")
         });
         for command in &config.commands {
@@ -129,6 +305,12 @@ fn main() {
                     }
                 }
             }
+            if !command.requirements.is_empty() && !command.requirements.satisfied() {
+                println!(
+                    "[提示] {} 的运行条件当前不满足，菜单中会隐藏该命令",
+                    command.id
+                );
+            }
         }
         println!(
             "配置检查完成：configVersion={}，共 {} 条命令",
@@ -142,44 +324,90 @@ fn main() {
     }
 
     if list {
-        println!(
-            "菜单标题：{}（configVersion {}）",
-            config.menu_title, config.config_version
-        );
-        println!("配置文件：{}", config.path.display());
-        for command in &config.commands {
-            let action = match &command.action {
-                Action::Run {
-                    executable,
-                    arguments,
-                    elevated,
-                } => format!(
-                    "run {} {} elevated={elevated}",
-                    executable,
-                    arguments.join(" ")
-                ),
-                Action::Script(script) => format!(
-                    "script mode={} timeoutMs={} origin={}",
-                    script.mode.as_str(),
-                    script.timeout_ms,
-                    script.origin
-                ),
-            };
-            let extensions = if command.extensions.is_empty() {
-                String::new()
-            } else {
-                format!(" extensions={}", command.extensions.join(","))
-            };
+        if as_json {
+            let commands: Vec<serde_json::Value> = config
+                .commands
+                .iter()
+                .map(|command| {
+                    json!({
+                        "id": command.id,
+                        "title": command.title,
+                        "description": command.description,
+                        "icon": command.icon,
+                        "scopes": command.scopes.iter().map(|scope| scope_name(*scope)).collect::<Vec<_>>(),
+                        "extensions": command.extensions,
+                        "order": command.order,
+                        "group": command.group,
+                        "requirements": {
+                            "programs": command.requirements.programs,
+                            "environment": command.requirements.environment,
+                            "paths": command.requirements.paths,
+                        },
+                        "action": action_json(command),
+                    })
+                })
+                .collect();
+            let output = json!({
+                "configVersion": config.config_version,
+                "menuTitle": config.menu_title,
+                "path": config.path,
+                "warnings": config.warnings,
+                "commands": commands,
+            });
+            match serde_json::to_string_pretty(&output) {
+                Ok(text) => println!("{text}"),
+                Err(error) => {
+                    eprintln!("生成 JSON 失败：{error}");
+                    std::process::exit(1);
+                }
+            }
+        } else {
             println!(
-                "  {:<16} {:<24} order={:<4} icon={:<20} scopes={:?}{}\n      {}",
-                command.id,
-                command.title,
-                command.order,
-                command.icon,
-                command.scopes,
-                extensions,
-                action
+                "菜单标题：{}（configVersion {}）",
+                config.menu_title, config.config_version
             );
+            println!("配置文件：{}", config.path.display());
+            for command in &config.commands {
+                let action = match &command.action {
+                    Action::Run {
+                        executable,
+                        arguments,
+                        elevated,
+                        ..
+                    } => format!(
+                        "run {} {} elevated={elevated}",
+                        executable,
+                        arguments.join(" ")
+                    ),
+                    Action::Script(script) => format!(
+                        "script mode={} timeoutMs={} origin={}",
+                        script.mode.as_str(),
+                        script.timeout_ms,
+                        script.origin
+                    ),
+                };
+                let extensions = if command.extensions.is_empty() {
+                    String::new()
+                } else {
+                    format!(" extensions={}", command.extensions.join(","))
+                };
+                let group = command
+                    .group
+                    .as_ref()
+                    .map(|group| format!(" group={group}"))
+                    .unwrap_or_default();
+                println!(
+                    "  {:<16} {:<24} order={:<4} icon={:<20} scopes={:?}{}{}\n      {}",
+                    command.id,
+                    command.title,
+                    command.order,
+                    command.icon,
+                    command.scopes,
+                    extensions,
+                    group,
+                    action
+                );
+            }
         }
         return;
     }
@@ -220,7 +448,7 @@ fn main() {
         std::process::exit(1);
     }
 
-    let context = ExecutionContext::new(dry_run, Rc::new(HeadlessHost));
+    let context = ExecutionContext::new(dry_run, Rc::new(HeadlessHost)).with_params(params);
     match quicktools_core::execute(&spec, &invocation, &context) {
         Ok(()) => {
             if dry_run {

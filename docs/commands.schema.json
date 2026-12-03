@@ -1,0 +1,164 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://github.com/wuxiemian/quick-tools/commands.schema.json",
+  "title": "QuickTools commands.json",
+  "description": "QuickTools 右键菜单命令配置。configVersion=2。",
+  "type": "object",
+  "required": ["configVersion", "commands"],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string"
+    },
+    "configVersion": {
+      "type": "integer",
+      "const": 2
+    },
+    "menuTitle": {
+      "type": "string",
+      "description": "一级菜单标题，默认“快捷工具”。"
+    },
+    "commands": {
+      "type": "array",
+      "items": { "$ref": "#/definitions/command" }
+    }
+  },
+  "definitions": {
+    "stringList": {
+      "oneOf": [
+        { "type": "string" },
+        { "type": "array", "items": { "type": "string" } }
+      ]
+    },
+    "scope": {
+      "type": "string",
+      "enum": ["directory", "background", "drive", "file", "multiple", "dir", "multi", "folder-background"]
+    },
+    "errorUi": {
+      "type": "string",
+      "enum": ["log", "none", "dialog", "alert"]
+    },
+    "runAction": {
+      "type": "object",
+      "required": ["type", "executable"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "run" },
+        "executable": {
+          "type": "string",
+          "description": "可执行文件；可写命令名（按 PATH/App Paths 解析）或绝对路径。"
+        },
+        "arguments": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "支持 {path}、{name}、{parent}、{file}、{fileName}、{stem}、{extension}、{count}、{files}。{files} 单独作为参数时展开为每个选中路径一个参数。"
+        },
+        "elevated": { "type": "boolean" },
+        "errorUi": { "$ref": "#/definitions/errorUi" }
+      }
+    },
+    "scriptAction": {
+      "type": "object",
+      "required": ["type"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "script" },
+        "source": {
+          "description": "内联脚本，可写字符串或字符串数组（每个元素一行）。",
+          "oneOf": [
+            { "type": "string" },
+            { "type": "array", "items": { "type": "string" } }
+          ]
+        },
+        "file": {
+          "type": "string",
+          "description": "脚本文件；相对路径以 commands.json 所在目录为基准。"
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["inline", "sync", "background", "async"]
+        },
+        "timeoutMs": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "墙上时钟限制；background 模式下 0 表示不限制。"
+        },
+        "errorUi": { "$ref": "#/definitions/errorUi" },
+        "params": {
+          "type": "object",
+          "description": "通过 system.params 暴露给脚本的参数对象。"
+        }
+      },
+      "anyOf": [
+        { "required": ["source"] },
+        { "required": ["file"] }
+      ]
+    },
+    "action": {
+      "oneOf": [
+        { "$ref": "#/definitions/runAction" },
+        { "$ref": "#/definitions/scriptAction" },
+        {
+          "type": "string",
+          "enum": ["run", "script"]
+        }
+      ]
+    },
+    "command": {
+      "type": "object",
+      "required": ["id", "title", "action"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "唯一标识，用于日志、CanonicalName 和 --command。"
+        },
+        "title": {
+          "type": "string",
+          "description": "菜单标题；支持 {path}、{file}、{count} 等占位符。"
+        },
+        "description": {
+          "type": "string",
+          "description": "菜单悬停提示；支持与 title 相同的占位符。"
+        },
+        "icon": {
+          "type": "string",
+          "description": "图标路径、程序名或 \"file,index\"。首次使用时缓存；修改该字段会生成新的缓存。"
+        },
+        "scopes": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/scope" },
+          "description": "默认 directory、background、drive。file 用于选中单个文件；multiple 用于多选。"
+        },
+        "extensions": {
+          "oneOf": [
+            { "type": "string" },
+            { "type": "array", "items": { "type": "string" } }
+          ],
+          "description": "扩展名过滤（忽略大小写，可带点）。多选时要求每个文件都匹配。"
+        },
+        "order": {
+          "type": "integer",
+          "description": "升序排列，默认 100。"
+        },
+        "group": {
+          "type": "string",
+          "description": "同一 group 的命令会放进同一个二级子菜单。"
+        },
+        "requiresProgram": {
+          "$ref": "#/definitions/stringList",
+          "description": "只有当这些程序都能通过 PATH/App Paths 找到时才显示命令。"
+        },
+        "requiresEnv": {
+          "$ref": "#/definitions/stringList",
+          "description": "只有当这些环境变量都存在时才显示命令。"
+        },
+        "requiresPath": {
+          "$ref": "#/definitions/stringList",
+          "description": "只有当这些路径都存在时才显示命令；相对路径以配置目录为基准，支持 %VAR%。"
+        },
+        "action": { "$ref": "#/definitions/action" }
+      }
+    }
+  }
+}

@@ -12,7 +12,7 @@ mod icons;
 
 use quicktools_core::log;
 use quicktools_core::{
-    load_config, Action, CommandSpec, ExecutionContext, Host, Invocation, Scope, ScriptMode,
+    load_config_cached, Action, CommandSpec, ExecutionContext, Host, Invocation, Scope, ScriptMode,
 };
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
@@ -20,8 +20,8 @@ use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use windows::core::{implement, Interface, Ref, Result, BOOL, GUID, HRESULT, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, CO_E_OBJNOTCONNECTED, E_NOTIMPL,
@@ -268,6 +268,8 @@ fn item_paths(items: &IShellItemArray) -> Vec<PathBuf> {
 struct CommandContext {
     site: Mutex<Option<windows::core::IUnknown>>,
     items: Mutex<Option<IShellItemArray>>,
+    invocation: Mutex<Option<(usize, u64, Invocation)>>,
+    generation: AtomicU64,
     warnings_logged: AtomicBool,
 }
 
@@ -276,6 +278,8 @@ impl CommandContext {
         Self {
             site: Mutex::new(None),
             items: Mutex::new(None),
+            invocation: Mutex::new(None),
+            generation: AtomicU64::new(0),
             warnings_logged: AtomicBool::new(false),
         }
     }
@@ -286,6 +290,13 @@ impl CommandContext {
         drop(guard);
         let mut items = self.items.lock().unwrap_or_else(|error| error.into_inner());
         *items = None;
+        drop(items);
+        let mut invocation = self
+            .invocation
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        *invocation = None;
+        self.generation.fetch_add(1, Ordering::Relaxed);
     }
 
     fn site_snapshot(&self) -> Option<windows::core::IUnknown> {
@@ -332,76 +343,101 @@ fn folder_of_view(view: &IShellView) -> Option<PathBuf> {
     display_name(&folder)
 }
 
-fn resolve_invocation(context: &CommandContext, items: Option<&IShellItemArray>) -> Invocation {
-    let effective_items = match items {
-        Some(array) => {
-            let count = unsafe { array.GetCount() }.unwrap_or(0);
-            let mut cached = context
+impl CommandContext {
+    /// Resolves the invocation for one menu open. Explorer asks for the state
+    /// of every subcommand, so the result is cached per item array and site
+    /// generation instead of re-querying the shell for each child.
+    fn resolve_invocation(&self, items: Option<&IShellItemArray>) -> Invocation {
+        let effective_items = match items {
+            Some(array) => {
+                let count = unsafe { array.GetCount() }.unwrap_or(0);
+                let mut cached = self.items.lock().unwrap_or_else(|error| error.into_inner());
+                if count == 0 {
+                    *cached = None;
+                    None
+                } else {
+                    *cached = Some(array.clone());
+                    Some(array.clone())
+                }
+            }
+            None => self
                 .items
                 .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone(),
+        };
+
+        let key = effective_items
+            .as_ref()
+            .map_or(0, |array| array.as_raw() as usize);
+        let generation = self.generation.load(Ordering::Relaxed);
+        {
+            let cached = self
+                .invocation
+                .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            if count == 0 {
-                *cached = None;
-                None
-            } else {
-                *cached = Some(array.clone());
-                Some(array.clone())
+            if let Some((cached_key, cached_generation, invocation)) = cached.as_ref() {
+                if *cached_key == key && *cached_generation == generation {
+                    return invocation.clone();
+                }
             }
         }
-        None => context
-            .items
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone(),
-    };
 
-    let selected = effective_items.as_ref().map(item_paths).unwrap_or_default();
-    let site_dir = context.site_folder();
+        let selected = effective_items.as_ref().map(item_paths).unwrap_or_default();
+        let site_dir = self.site_folder();
 
-    let scope = if selected.len() > 1 {
-        Scope::Multiple
-    } else if let Some(path) = selected.first() {
-        if path.is_file() {
-            Scope::File
-        } else if path.parent().is_none() {
-            Scope::Drive
-        } else if site_dir
-            .as_deref()
-            .is_some_and(|site| paths_equal(site, path))
-        {
-            // The modern Windows 11 menu populates the item array even for a
-            // background click (with the folder being displayed). If the item
-            // is the view's own folder, this is really a background click.
-            Scope::Background
+        let scope = if selected.len() > 1 {
+            Scope::Multiple
+        } else if let Some(path) = selected.first() {
+            if path.is_file() {
+                Scope::File
+            } else if path.parent().is_none() {
+                Scope::Drive
+            } else if site_dir
+                .as_deref()
+                .is_some_and(|site| paths_equal(site, path))
+            {
+                // The modern Windows 11 menu populates the item array even for
+                // a background click (with the folder being displayed). If the
+                // item is the view's own folder, this is really a background
+                // click.
+                Scope::Background
+            } else {
+                Scope::Directory
+            }
         } else {
-            Scope::Directory
+            Scope::Background
+        };
+
+        let mut base_dir = match scope {
+            Scope::Background => site_dir.clone().or_else(|| selected.first().cloned()),
+            Scope::File => selected
+                .first()
+                .and_then(|path| path.parent().map(Path::to_path_buf)),
+            _ => selected.first().cloned().or(site_dir),
+        };
+
+        if let Some(base) = &base_dir {
+            if base.is_file() {
+                base_dir = base.parent().map(Path::to_path_buf);
+            }
         }
-    } else {
-        Scope::Background
-    };
 
-    let mut base_dir = match scope {
-        Scope::Background => site_dir.clone().or_else(|| selected.first().cloned()),
-        Scope::File => selected
-            .first()
-            .and_then(|path| path.parent().map(Path::to_path_buf)),
-        _ => selected.first().cloned().or(site_dir),
-    };
-
-    if let Some(base) = &base_dir {
-        if base.is_file() {
-            base_dir = base.parent().map(Path::to_path_buf);
-        }
-    }
-
-    Invocation {
-        scope,
-        base_dir,
-        selected,
+        let invocation = Invocation {
+            scope,
+            base_dir,
+            selected,
+        };
+        *self
+            .invocation
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) =
+            Some((key, generation, invocation.clone()));
+        invocation
     }
 }
 
-fn spawn_execute(spec: CommandSpec, invocation: Invocation) {
+fn spawn_execute(spec: Arc<CommandSpec>, invocation: Invocation) {
     let result = std::thread::Builder::new()
         .name("QuickToolsInvoke".to_string())
         .spawn(move || {
@@ -570,6 +606,61 @@ fn begin_rename(context: &CommandContext, path: &Path) -> std::result::Result<bo
     Ok(false)
 }
 
+enum MenuEntry {
+    Leaf(Arc<CommandSpec>),
+    Group {
+        title: String,
+        specs: Vec<Arc<CommandSpec>>,
+    },
+}
+
+fn build_menu_commands(
+    context: &Rc<CommandContext>,
+    specs: Vec<Arc<CommandSpec>>,
+) -> Vec<IExplorerCommand> {
+    let mut entries: Vec<MenuEntry> = Vec::new();
+    for spec in specs {
+        match spec.group.clone() {
+            Some(title) => {
+                let existing = entries.iter_mut().find_map(|entry| match entry {
+                    MenuEntry::Group {
+                        title: group_title,
+                        specs,
+                    } if *group_title == title => Some(specs),
+                    _ => None,
+                });
+                match existing {
+                    Some(members) => members.push(spec),
+                    None => entries.push(MenuEntry::Group {
+                        title,
+                        specs: vec![spec],
+                    }),
+                }
+            }
+            None => entries.push(MenuEntry::Leaf(spec)),
+        }
+    }
+
+    entries
+        .into_iter()
+        .map(|entry| -> IExplorerCommand {
+            match entry {
+                MenuEntry::Leaf(spec) => SubCommand {
+                    context: context.clone(),
+                    spec,
+                }
+                .into(),
+                MenuEntry::Group { title, specs } => GroupCommand {
+                    context: context.clone(),
+                    title,
+                    specs,
+                }
+                .into(),
+            }
+        })
+        .collect()
+}
+
 #[implement(IExplorerCommand, IObjectWithSite, Agile = false)]
 struct RootCommand {
     context: Rc<CommandContext>,
@@ -585,7 +676,7 @@ impl RootCommand {
 
 impl IExplorerCommand_Impl for RootCommand_Impl {
     fn GetTitle(&self, _items: Ref<IShellItemArray>) -> Result<PWSTR> {
-        co_task_string(&load_config().menu_title)
+        co_task_string(&load_config_cached().menu_title)
     }
 
     fn GetIcon(&self, _items: Ref<IShellItemArray>) -> Result<PWSTR> {
@@ -601,8 +692,8 @@ impl IExplorerCommand_Impl for RootCommand_Impl {
     }
 
     fn GetState(&self, items: Ref<IShellItemArray>, _slow: BOOL) -> Result<u32> {
-        let invocation = resolve_invocation(&self.context, items.as_ref());
-        let config = load_config();
+        let invocation = self.context.resolve_invocation(items.as_ref());
+        let config = load_config_cached();
         if config
             .commands
             .iter()
@@ -615,7 +706,7 @@ impl IExplorerCommand_Impl for RootCommand_Impl {
     }
 
     fn Invoke(&self, items: Ref<IShellItemArray>, _bind: Ref<IBindCtx>) -> Result<()> {
-        let invocation = resolve_invocation(&self.context, items.as_ref());
+        let invocation = self.context.resolve_invocation(items.as_ref());
         log::info(&format!(
             "根菜单被调用（scope={:?}），忽略",
             invocation.scope
@@ -628,7 +719,7 @@ impl IExplorerCommand_Impl for RootCommand_Impl {
     }
 
     fn EnumSubCommands(&self) -> Result<IEnumExplorerCommand> {
-        let config = load_config();
+        let config = load_config_cached();
         if !self.context.warnings_logged.swap(true, Ordering::Relaxed) {
             log::info(&format!("加载命令配置：{}", config.path.display()));
             for warning in &config.warnings {
@@ -636,23 +727,10 @@ impl IExplorerCommand_Impl for RootCommand_Impl {
             }
         }
 
-        icons::cleanup_periodically(&config.commands);
+        let specs: Vec<Arc<CommandSpec>> = config.commands.into_iter().map(Arc::new).collect();
+        icons::cleanup_periodically(&specs);
 
-        let mut specs = config.commands.clone();
-        specs.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.title.cmp(&b.title)));
-
-        let commands: Vec<IExplorerCommand> = specs
-            .into_iter()
-            .map(|spec| {
-                let command: IExplorerCommand = SubCommand {
-                    context: self.context.clone(),
-                    spec,
-                }
-                .into();
-                command
-            })
-            .collect();
-
+        let commands = build_menu_commands(&self.context, specs);
         let enumerator: IEnumExplorerCommand = CommandEnumerator {
             commands,
             index: Mutex::new(0),
@@ -676,12 +754,19 @@ impl IObjectWithSite_Impl for RootCommand_Impl {
 #[implement(IExplorerCommand, Agile = false)]
 struct SubCommand {
     context: Rc<CommandContext>,
-    spec: CommandSpec,
+    spec: Arc<CommandSpec>,
 }
 
 impl IExplorerCommand_Impl for SubCommand_Impl {
-    fn GetTitle(&self, _items: Ref<IShellItemArray>) -> Result<PWSTR> {
-        co_task_string(&self.spec.title)
+    fn GetTitle(&self, items: Ref<IShellItemArray>) -> Result<PWSTR> {
+        let title = match items.as_ref() {
+            Some(items) => {
+                let invocation = self.context.resolve_invocation(Some(items));
+                self.spec.title_for(&invocation)
+            }
+            None => self.spec.title.clone(),
+        };
+        co_task_string(&title)
     }
 
     fn GetIcon(&self, _items: Ref<IShellItemArray>) -> Result<PWSTR> {
@@ -694,8 +779,18 @@ impl IExplorerCommand_Impl for SubCommand_Impl {
         co_task_string(&icon)
     }
 
-    fn GetToolTip(&self, _items: Ref<IShellItemArray>) -> Result<PWSTR> {
-        co_task_string("")
+    fn GetToolTip(&self, items: Ref<IShellItemArray>) -> Result<PWSTR> {
+        if self.spec.description.is_empty() {
+            return co_task_string("");
+        }
+        let tooltip = match items.as_ref() {
+            Some(items) => {
+                let invocation = self.context.resolve_invocation(Some(items));
+                self.spec.description_for(&invocation)
+            }
+            None => self.spec.description.clone(),
+        };
+        co_task_string(&tooltip)
     }
 
     fn GetCanonicalName(&self) -> Result<GUID> {
@@ -703,7 +798,7 @@ impl IExplorerCommand_Impl for SubCommand_Impl {
     }
 
     fn GetState(&self, items: Ref<IShellItemArray>, _slow: BOOL) -> Result<u32> {
-        let invocation = resolve_invocation(&self.context, items.as_ref());
+        let invocation = self.context.resolve_invocation(items.as_ref());
         if self.spec.matches(&invocation) {
             Ok(ECS_ENABLED.0 as u32)
         } else {
@@ -712,7 +807,7 @@ impl IExplorerCommand_Impl for SubCommand_Impl {
     }
 
     fn Invoke(&self, items: Ref<IShellItemArray>, _bind: Ref<IBindCtx>) -> Result<()> {
-        let invocation = resolve_invocation(&self.context, items.as_ref());
+        let invocation = self.context.resolve_invocation(items.as_ref());
         if !self.spec.matches(&invocation) {
             log::warn(&format!(
                 "命令 {} 在不适用路径/作用域被调用：{:?}",
@@ -749,6 +844,81 @@ impl IExplorerCommand_Impl for SubCommand_Impl {
 
     fn EnumSubCommands(&self) -> Result<IEnumExplorerCommand> {
         Err(E_NOTIMPL.into())
+    }
+}
+
+#[implement(IExplorerCommand, Agile = false)]
+struct GroupCommand {
+    context: Rc<CommandContext>,
+    title: String,
+    specs: Vec<Arc<CommandSpec>>,
+}
+
+impl IExplorerCommand_Impl for GroupCommand_Impl {
+    fn GetTitle(&self, items: Ref<IShellItemArray>) -> Result<PWSTR> {
+        let title = match items.as_ref() {
+            Some(items) => {
+                let invocation = self.context.resolve_invocation(Some(items));
+                quicktools_core::template::render(&self.title, &invocation)
+            }
+            None => self.title.clone(),
+        };
+        co_task_string(&title)
+    }
+
+    fn GetIcon(&self, _items: Ref<IShellItemArray>) -> Result<PWSTR> {
+        let icon = self
+            .specs
+            .first()
+            .map(|spec| icons::cached_icon(&spec.icon))
+            .unwrap_or_default();
+        co_task_string(&icon)
+    }
+
+    fn GetToolTip(&self, _items: Ref<IShellItemArray>) -> Result<PWSTR> {
+        co_task_string("")
+    }
+
+    fn GetCanonicalName(&self) -> Result<GUID> {
+        Ok(command_canonical_name(&format!("group:{}", self.title)))
+    }
+
+    fn GetState(&self, items: Ref<IShellItemArray>, _slow: BOOL) -> Result<u32> {
+        let invocation = self.context.resolve_invocation(items.as_ref());
+        if self.specs.iter().any(|spec| spec.matches(&invocation)) {
+            Ok(ECS_ENABLED.0 as u32)
+        } else {
+            Ok(ECS_HIDDEN.0 as u32)
+        }
+    }
+
+    fn Invoke(&self, _items: Ref<IShellItemArray>, _bind: Ref<IBindCtx>) -> Result<()> {
+        Ok(())
+    }
+
+    fn GetFlags(&self) -> Result<u32> {
+        Ok(ECF_HASSUBCOMMANDS.0 as u32)
+    }
+
+    fn EnumSubCommands(&self) -> Result<IEnumExplorerCommand> {
+        let commands: Vec<IExplorerCommand> = self
+            .specs
+            .iter()
+            .cloned()
+            .map(|spec| -> IExplorerCommand {
+                SubCommand {
+                    context: self.context.clone(),
+                    spec,
+                }
+                .into()
+            })
+            .collect();
+        let enumerator: IEnumExplorerCommand = CommandEnumerator {
+            commands,
+            index: Mutex::new(0),
+        }
+        .into();
+        Ok(enumerator)
     }
 }
 
@@ -876,6 +1046,26 @@ pub extern "system" fn DllCanUnloadNow() -> HRESULT {
 }
 
 #[cfg(test)]
+fn test_config_dir() -> PathBuf {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("QuickToolsShellTest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create test config dir");
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("packaging")
+            .join("default-commands.json");
+        std::fs::copy(source, dir.join("commands.json"))
+            .expect("copy default config into the test directory");
+        std::env::set_var("QUICKTOOLS_CONFIG_DIR", &dir);
+        dir
+    })
+    .clone()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::ffi::c_void;
@@ -906,6 +1096,7 @@ mod tests {
     #[test]
     fn class_factory_creates_a_working_submenu() {
         unsafe {
+            test_config_dir();
             let command = create_command(CLSID_ROOT);
 
             let title = take_string(
@@ -926,7 +1117,7 @@ mod tests {
                 .expect("root state");
             assert_eq!(state, ECS_ENABLED.0 as u32);
 
-            let config = quicktools_core::load_config();
+            let config = quicktools_core::load_config_cached();
             let expected = config.commands.len();
             assert!(expected > 0);
 

@@ -3,6 +3,8 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::SystemTime;
 
 const DEFAULT_CONFIG: &str = include_str!("../../../packaging/default-commands.json");
 const DEFAULT_MENU_TITLE: &str = "快捷工具";
@@ -33,6 +35,33 @@ impl Scope {
 
     fn default_scopes() -> Vec<Self> {
         vec![Self::Directory, Self::Background, Self::Drive]
+    }
+}
+
+/// Optional prerequisites for showing a command. A command is hidden when any
+/// prerequisite is missing, so a menu item does not fail after the user clicks
+/// it simply because an external program is not installed.
+#[derive(Clone, Debug, Default)]
+pub struct CommandRequirements {
+    pub programs: Vec<String>,
+    pub environment: Vec<String>,
+    pub paths: Vec<PathBuf>,
+}
+
+impl CommandRequirements {
+    pub fn is_empty(&self) -> bool {
+        self.programs.is_empty() && self.environment.is_empty() && self.paths.is_empty()
+    }
+
+    pub fn satisfied(&self) -> bool {
+        self.programs
+            .iter()
+            .all(|program| crate::launch::which(program).is_some())
+            && self
+                .environment
+                .iter()
+                .all(|name| std::env::var_os(name).is_some())
+            && self.paths.iter().all(|path| path.exists())
     }
 }
 
@@ -92,6 +121,15 @@ pub struct ScriptSpec {
     /// Rhai's operation limits still apply.
     pub timeout_ms: u64,
     pub error_ui: ErrorUi,
+    /// For file scripts, the source file. Used to invalidate the config cache
+    /// when the script is edited.
+    pub source_path: Option<PathBuf>,
+    /// Directory Rhai `import` statements resolve against.
+    pub import_dir: Option<PathBuf>,
+    /// Values exposed to the script as `system.params`.
+    pub params: BTreeMap<String, Value>,
+    pub command_id: String,
+    pub command_title: String,
 }
 
 #[derive(Clone, Debug)]
@@ -100,6 +138,7 @@ pub enum Action {
         executable: String,
         arguments: Vec<String>,
         elevated: bool,
+        error_ui: ErrorUi,
     },
     Script(ScriptSpec),
 }
@@ -107,13 +146,21 @@ pub enum Action {
 #[derive(Clone, Debug)]
 pub struct CommandSpec {
     pub id: String,
+    /// Raw title. It may contain `{path}`, `{file}`, `{count}` and other
+    /// placeholders that are expanded for the current invocation.
     pub title: String,
+    /// Tooltip shown by Explorer. May contain the same placeholders.
+    pub description: String,
     pub icon: String,
     pub scopes: Vec<Scope>,
     /// Optional file-extension filter (without dots, lowercase). Empty means
-    /// every file. Only single-file invocations are matched when non-empty.
+    /// every file. For a multi-selection, every selected file must match.
     pub extensions: Vec<String>,
     pub order: i32,
+    /// Optional submenu title. Commands with the same group are nested under
+    /// one submenu, preserving `order` inside the group.
+    pub group: Option<String>,
+    pub requirements: CommandRequirements,
     pub action: Action,
 }
 
@@ -127,8 +174,18 @@ impl CommandSpec {
         if !self.applicable(invocation.scope) {
             return false;
         }
+        if !self.requirements.is_empty() && !self.requirements.satisfied() {
+            return false;
+        }
         if self.extensions.is_empty() {
             return true;
+        }
+        if invocation.scope == Scope::Multiple {
+            return !invocation.selected.is_empty()
+                && invocation
+                    .selected
+                    .iter()
+                    .all(|path| extension_matches(path, &self.extensions));
         }
         if invocation.scope != Scope::File {
             return false;
@@ -148,6 +205,26 @@ impl CommandSpec {
     pub fn is_elevated(&self) -> bool {
         matches!(self.action, Action::Run { elevated: true, .. })
     }
+
+    /// Title for the current selection, with placeholders expanded.
+    pub fn title_for(&self, invocation: &Invocation) -> String {
+        crate::template::render(&self.title, invocation)
+    }
+
+    /// Tooltip for the current selection, with placeholders expanded.
+    pub fn description_for(&self, invocation: &Invocation) -> String {
+        crate::template::render(&self.description, invocation)
+    }
+}
+
+fn extension_matches(path: &Path, extensions: &[String]) -> bool {
+    let Some(extension) = path.extension() else {
+        return false;
+    };
+    let extension = format!("{}", Path::new(extension).display());
+    extensions
+        .iter()
+        .any(|candidate| candidate.eq_ignore_ascii_case(&extension))
 }
 
 #[derive(Clone, Debug)]
@@ -164,6 +241,9 @@ pub struct LoadedConfig {
     pub commands: Vec<CommandSpec>,
     pub warnings: Vec<String>,
     pub path: PathBuf,
+    /// Script files read while building this config, used for cache
+    /// invalidation.
+    script_files: Vec<PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -174,6 +254,10 @@ struct ConfigFile {
     menu_title: Option<String>,
     #[serde(default)]
     commands: Vec<ExternalCommand>,
+    /// Unknown keys are reported instead of silently ignored, so a typo such
+    /// as `requiresPrograms` is visible in the log.
+    #[serde(flatten, default)]
+    extra: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -182,6 +266,8 @@ struct ExternalCommand {
     id: String,
     #[serde(default)]
     title: String,
+    #[serde(default)]
+    description: String,
     #[serde(default)]
     icon: String,
     #[serde(default)]
@@ -192,25 +278,42 @@ struct ExternalCommand {
     #[serde(default)]
     order: Option<i32>,
     #[serde(default)]
+    group: Option<String>,
+    #[serde(rename = "requiresProgram", default)]
+    requires_program: Option<Value>,
+    #[serde(rename = "requiresEnv", default)]
+    requires_env: Option<Value>,
+    #[serde(rename = "requiresPath", default)]
+    requires_path: Option<Value>,
+    #[serde(default)]
     action: Option<Value>,
+    #[serde(flatten, default)]
+    extra: BTreeMap<String, Value>,
 }
 
 fn add_default_config_warnings(warnings: &mut Vec<String>) {
-    if let Some(profile) = std::env::var_os("USERPROFILE") {
-        warnings.push(format!(
-            "默认命令配置已写入 {}；如需修改请编辑该文件，改完无需重新安装。",
-            PathBuf::from(profile)
-                .join("AppData")
-                .join("Local")
-                .join("QuickTools")
-                .join("commands.json")
-                .display()
-        ));
-    }
+    warnings.push(format!(
+        "已使用内置默认命令配置；如需修改请编辑 {}，改完无需重新安装。",
+        config_path().display()
+    ));
 }
 
-/// `%LOCALAPPDATA%\QuickTools\commands.json`
+/// Returns the active config file.
+///
+/// `QUICKTOOLS_CONFIG_FILE` wins, then `QUICKTOOLS_CONFIG_DIR`, then
+/// `%LOCALAPPDATA%\QuickTools\commands.json`. The overrides exist mainly for
+/// tests and portable diagnostics so they never touch the real user config.
 pub fn config_path() -> PathBuf {
+    for name in ["QUICKTOOLS_CONFIG_FILE", "QUICKTOOLS_CONFIG_DIR"] {
+        let Some(value) = std::env::var_os(name).filter(|value| !value.is_empty()) else {
+            continue;
+        };
+        let path = PathBuf::from(value);
+        if name == "QUICKTOOLS_CONFIG_DIR" {
+            return path.join("commands.json");
+        }
+        return path;
+    }
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
         return PathBuf::from(local)
             .join("QuickTools")
@@ -226,6 +329,14 @@ pub fn config_path() -> PathBuf {
     std::env::temp_dir()
         .join("QuickTools")
         .join("commands.json")
+}
+
+/// Directory that stores the config, logs and icon cache.
+pub fn config_dir() -> PathBuf {
+    config_path()
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| std::env::temp_dir().join("QuickTools"))
 }
 
 /// Creates the config directory and the default config if no config exists yet.
@@ -266,7 +377,7 @@ pub fn load_config() -> LoadedConfig {
     };
 
     let config_dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let (config_version, menu_title, commands, mut parse_warnings) =
+    let (config_version, menu_title, commands, mut parse_warnings, script_files) =
         build_config(parsed, config_dir);
     warnings.append(&mut parse_warnings);
 
@@ -276,13 +387,83 @@ pub fn load_config() -> LoadedConfig {
         commands,
         warnings,
         path,
+        script_files,
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let metadata = fs::metadata(path).ok()?;
+    Some(FileStamp {
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+    })
+}
+
+struct CachedConfig {
+    path: PathBuf,
+    stamp: Option<FileStamp>,
+    scripts: Vec<(PathBuf, Option<FileStamp>)>,
+    config: LoadedConfig,
+}
+
+static CONFIG_CACHE: Mutex<Option<CachedConfig>> = Mutex::new(None);
+
+/// Loads the config, reusing the previous parse while the config file and every
+/// referenced script file keep the same size and modification time.
+///
+/// Explorer calls `GetTitle`, `GetState` and `EnumSubCommands` for every menu,
+/// so avoiding a full JSON parse and script disk read is worthwhile. A failed
+/// read or parse is cached too; the menu recovers automatically when the file
+/// changes.
+pub fn load_config_cached() -> LoadedConfig {
+    let path = ensure_config_file();
+    let stamp = file_stamp(&path);
+
+    {
+        let cache = CONFIG_CACHE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(cached) = cache.as_ref() {
+            if cached.path == path
+                && cached.stamp == stamp
+                && cached
+                    .scripts
+                    .iter()
+                    .all(|(script, expected)| file_stamp(script) == *expected)
+            {
+                return cached.config.clone();
+            }
+        }
+    }
+
+    let config = load_config();
+    let scripts: Vec<(PathBuf, Option<FileStamp>)> = config
+        .script_files
+        .iter()
+        .map(|script| (script.clone(), file_stamp(script)))
+        .collect();
+    let cached = CachedConfig {
+        path,
+        stamp,
+        scripts,
+        config: config.clone(),
+    };
+    *CONFIG_CACHE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = Some(cached);
+    config
 }
 
 fn build_config(
     parsed: ConfigFile,
     config_dir: &Path,
-) -> (u32, String, Vec<CommandSpec>, Vec<String>) {
+) -> (u32, String, Vec<CommandSpec>, Vec<String>, Vec<PathBuf>) {
     let declared_version = parsed.config_version;
     let config_version = declared_version.unwrap_or(CURRENT_CONFIG_VERSION);
     let menu_title = parsed
@@ -301,6 +482,12 @@ fn build_config(
             "configVersion={config_version} 不受支持（当前为 {CURRENT_CONFIG_VERSION}），配置可能无法正确解析"
         ));
     }
+    for key in parsed.extra.keys() {
+        if key != "$schema" {
+            warnings.push(format!("配置中有无法识别的字段：{key}，已忽略"));
+        }
+    }
+    let mut script_files = Vec::new();
     let mut commands: BTreeMap<String, CommandSpec> = BTreeMap::new();
 
     for external in parsed.commands {
@@ -309,6 +496,9 @@ fn build_config(
         if id.is_empty() || title.is_empty() {
             warnings.push("忽略了一条缺少 id/title 的命令配置".to_string());
             continue;
+        }
+        for key in external.extra.keys() {
+            warnings.push(format!("命令 {id} 中有无法识别的字段：{key}，已忽略"));
         }
 
         let mut scopes = Vec::new();
@@ -327,8 +517,55 @@ fn build_config(
         }
 
         let extensions = parse_extensions(external.extensions.as_ref(), &id, &mut warnings);
+        if !extensions.is_empty()
+            && !scopes
+                .iter()
+                .any(|scope| matches!(scope, Scope::File | Scope::Multiple))
+        {
+            warnings.push(format!(
+                "命令 {id} 配置了 extensions，但 scopes 中没有 file/multiple，该命令不会显示"
+            ));
+        }
 
-        let Some(action) = parse_action(&external, &id, config_dir, &mut warnings) else {
+        let requirements = CommandRequirements {
+            programs: parse_string_list(
+                external.requires_program.as_ref(),
+                "requiresProgram",
+                &id,
+                &mut warnings,
+            ),
+            environment: parse_string_list(
+                external.requires_env.as_ref(),
+                "requiresEnv",
+                &id,
+                &mut warnings,
+            ),
+            paths: parse_string_list(
+                external.requires_path.as_ref(),
+                "requiresPath",
+                &id,
+                &mut warnings,
+            )
+            .into_iter()
+            .map(|value| {
+                let expanded = PathBuf::from(crate::platform::expand_env(&value));
+                if expanded.is_absolute() {
+                    expanded
+                } else {
+                    config_dir.join(expanded)
+                }
+            })
+            .collect(),
+        };
+
+        let Some(action) = parse_action(
+            &external,
+            &id,
+            &title,
+            config_dir,
+            &mut script_files,
+            &mut warnings,
+        ) else {
             continue;
         };
 
@@ -339,6 +576,12 @@ fn build_config(
             scopes,
             extensions,
             order: external.order.unwrap_or(100),
+            group: external
+                .group
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty()),
+            requirements,
+            description: external.description.trim().to_owned(),
             action,
         };
         if commands.insert(id.clone(), spec).is_some() {
@@ -349,7 +592,38 @@ fn build_config(
     let mut commands: Vec<CommandSpec> = commands.into_values().collect();
     commands.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.title.cmp(&b.title)));
 
-    (config_version, menu_title, commands, warnings)
+    (config_version, menu_title, commands, warnings, script_files)
+}
+
+/// Parses a string or string array option, warning about and skipping invalid
+/// entries instead of silently changing the command's behaviour.
+fn parse_string_list(
+    value: Option<&Value>,
+    field: &str,
+    id: &str,
+    warnings: &mut Vec<String>,
+) -> Vec<String> {
+    let items: Vec<&Value> = match value {
+        None | Some(Value::Null) => return Vec::new(),
+        Some(value @ Value::String(_)) => vec![value],
+        Some(Value::Array(items)) => items.iter().collect(),
+        Some(_) => {
+            warnings.push(format!(
+                "命令 {id} 的 {field} 必须是字符串或字符串数组，已忽略"
+            ));
+            return Vec::new();
+        }
+    };
+    let mut values = Vec::new();
+    for item in items {
+        match item.as_str().map(str::trim).filter(|text| !text.is_empty()) {
+            Some(text) => values.push(text.to_owned()),
+            None => warnings.push(format!(
+                "命令 {id} 的 {field} 中有空值或非字符串项，已忽略该项"
+            )),
+        }
+    }
+    values
 }
 
 fn parse_extensions(value: Option<&Value>, id: &str, warnings: &mut Vec<String>) -> Vec<String> {
@@ -389,7 +663,9 @@ fn parse_extensions(value: Option<&Value>, id: &str, warnings: &mut Vec<String>)
 fn parse_action(
     external: &ExternalCommand,
     id: &str,
+    title: &str,
     config_dir: &Path,
+    script_files: &mut Vec<PathBuf>,
     warnings: &mut Vec<String>,
 ) -> Option<Action> {
     let (kind, options) = match &external.action {
@@ -411,9 +687,32 @@ fn parse_action(
         }
     };
 
+    if let Some(options) = options {
+        let known: &[&str] = match kind.as_str() {
+            "run" => &["type", "executable", "arguments", "elevated", "errorUi"],
+            "script" => &[
+                "type",
+                "source",
+                "file",
+                "mode",
+                "timeoutMs",
+                "errorUi",
+                "params",
+            ],
+            _ => &["type"],
+        };
+        for key in options.keys() {
+            if !known.contains(&key.as_str()) {
+                warnings.push(format!(
+                    "命令 {id} 的 action 中有无法识别的字段：{key}，已忽略"
+                ));
+            }
+        }
+    }
+
     match kind.as_str() {
         "run" => parse_run(id, options, warnings),
-        "script" => parse_script(id, options, config_dir, warnings),
+        "script" => parse_script(id, title, options, config_dir, script_files, warnings),
         _ => {
             warnings.push(format!("命令 {id} 的 action.type 无法识别：{kind}，已忽略"));
             None
@@ -441,38 +740,71 @@ fn parse_run(
         Some(Value::Array(items)) => {
             let mut arguments = Vec::with_capacity(items.len());
             for item in items {
-                match item.as_str() {
-                    Some(value) => arguments.push(value.to_string()),
-                    None => warnings.push(format!(
-                        "命令 {id} 的 arguments 必须全部是字符串，已忽略这一项"
-                    )),
-                }
+                let Some(value) = item.as_str() else {
+                    warnings.push(format!(
+                        "命令 {id} 的 arguments 必须全部是字符串，已忽略该命令"
+                    ));
+                    return None;
+                };
+                arguments.push(value.to_owned());
             }
             arguments
         }
         Some(_) => {
-            warnings.push(format!("命令 {id} 的 arguments 必须是数组，已按空参数处理"));
-            Vec::new()
+            warnings.push(format!(
+                "命令 {id} 的 arguments 必须是字符串数组，已忽略该命令"
+            ));
+            return None;
         }
         None => Vec::new(),
     };
 
-    let elevated = options
-        .and_then(|map| map.get("elevated"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let elevated = match options.and_then(|map| map.get("elevated")) {
+        None => false,
+        Some(value) => match value.as_bool() {
+            Some(value) => value,
+            None => {
+                warnings.push(format!("命令 {id} 的 elevated 必须是布尔值，已忽略该命令"));
+                return None;
+            }
+        },
+    };
+
+    let error_ui = parse_error_ui(options, id, warnings);
 
     Some(Action::Run {
         executable,
         arguments,
         elevated,
+        error_ui,
     })
+}
+
+fn parse_error_ui(
+    options: Option<&serde_json::Map<String, Value>>,
+    id: &str,
+    warnings: &mut Vec<String>,
+) -> ErrorUi {
+    options
+        .and_then(|map| map.get("errorUi"))
+        .and_then(Value::as_str)
+        .map(|value| {
+            ErrorUi::parse(value).unwrap_or_else(|| {
+                warnings.push(format!(
+                    "命令 {id} 的 errorUi 无法识别：{value}，按 log 处理"
+                ));
+                ErrorUi::Log
+            })
+        })
+        .unwrap_or(ErrorUi::Log)
 }
 
 fn parse_script(
     id: &str,
+    title: &str,
     options: Option<&serde_json::Map<String, Value>>,
     config_dir: &Path,
+    script_files: &mut Vec<PathBuf>,
     warnings: &mut Vec<String>,
 ) -> Option<Action> {
     let Some(options) = options else {
@@ -494,7 +826,7 @@ fn parse_script(
 
     let inline_source = options.get("source");
     let file_source = options.get("file").and_then(Value::as_str).map(str::trim);
-    let (source, origin) = if let Some(value) = inline_source {
+    let (source, origin, source_path) = if let Some(value) = inline_source {
         if file_source.is_some() {
             warnings.push(format!(
                 "命令 {id} 同时配置了 source 和 file，已优先使用 source"
@@ -532,7 +864,7 @@ fn parse_script(
                 return None;
             }
         };
-        (text, format!("命令 {id} 的内联脚本"))
+        (text, format!("命令 {id} 的内联脚本"), None)
     } else if let Some(file) = file_source.filter(|value| !value.is_empty()) {
         let path = if Path::new(file).is_absolute() {
             PathBuf::from(file)
@@ -549,7 +881,9 @@ fn parse_script(
                 return None;
             }
         };
-        (text, path.display().to_string())
+        let origin = format!("{}", path.display());
+        script_files.push(path.clone());
+        (text, origin, Some(path))
     } else {
         warnings.push(format!(
             "命令 {id} 的 script 必须提供 source 或 file，已忽略"
@@ -584,18 +918,24 @@ fn parse_script(
         Some(value) => value.clamp(100, max_timeout),
     };
 
-    let error_ui = options
-        .get("errorUi")
-        .and_then(Value::as_str)
-        .map(|value| {
-            ErrorUi::parse(value).unwrap_or_else(|| {
-                warnings.push(format!(
-                    "命令 {id} 的 errorUi 无法识别：{value}，按 log 处理"
-                ));
-                ErrorUi::Log
-            })
-        })
-        .unwrap_or(ErrorUi::Log);
+    let error_ui = parse_error_ui(Some(options), id, warnings);
+
+    let params = match options.get("params") {
+        None | Some(Value::Null) => BTreeMap::new(),
+        Some(Value::Object(map)) => map
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+        Some(_) => {
+            warnings.push(format!("命令 {id} 的 params 必须是对象，已按空参数处理"));
+            BTreeMap::new()
+        }
+    };
+
+    let import_dir = match &source_path {
+        Some(path) => path.parent().map(Path::to_path_buf),
+        None => Some(config_dir.to_path_buf()),
+    };
 
     Some(Action::Script(ScriptSpec {
         source,
@@ -603,6 +943,11 @@ fn parse_script(
         mode,
         timeout_ms,
         error_ui,
+        source_path,
+        import_dir,
+        params,
+        command_id: id.to_owned(),
+        command_title: title.to_owned(),
     }))
 }
 
@@ -652,7 +997,7 @@ mod tests {
     #[test]
     fn parses_v2_actions() {
         let parsed: ConfigFile = serde_json::from_str(V2).expect("valid v2 config");
-        let (version, title, commands, warnings) = build_config(parsed, Path::new("."));
+        let (version, title, commands, warnings, _) = build_config(parsed, Path::new("."));
         assert_eq!(version, 2);
         assert_eq!(title, "工具");
         assert!(warnings.is_empty(), "{warnings:?}");
@@ -663,6 +1008,7 @@ mod tests {
                 executable,
                 arguments,
                 elevated,
+                ..
             } => {
                 assert_eq!(executable, "cmd.exe");
                 assert_eq!(arguments.len(), 3);
@@ -693,34 +1039,34 @@ mod tests {
           ]
         }"#;
         let parsed: ConfigFile = serde_json::from_str(text).expect("valid JSON");
-        let (_, _, commands, warnings) = build_config(parsed, Path::new("."));
+        let (_, _, commands, warnings, _) = build_config(parsed, Path::new("."));
         assert!(commands.is_empty());
         assert!(warnings.iter().any(|warning| warning.contains("无法识别")));
     }
 
     #[test]
-    fn extension_filters_match_single_files_only() {
+    fn extension_filters_match_single_and_multi_selections() {
         let text = r#"{
           "configVersion": 2,
           "commands": [
             {
               "id": "ps",
               "title": "PS",
-              "scopes": ["file"],
+              "scopes": ["file", "multiple"],
               "extensions": [".PS1", "ps2"],
               "action": { "type": "run", "executable": "pwsh.exe" }
             },
             {
               "id": "ps-single",
               "title": "PS single",
-              "scopes": ["file"],
+              "scopes": ["file", "multiple"],
               "extensions": "ps1",
               "action": { "type": "run", "executable": "pwsh.exe" }
             }
           ]
         }"#;
         let parsed: ConfigFile = serde_json::from_str(text).expect("valid config");
-        let (_, _, commands, warnings) = build_config(parsed, Path::new("."));
+        let (_, _, commands, warnings, _) = build_config(parsed, Path::new("."));
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(commands[0].extensions, vec!["ps1", "ps2"]);
         assert_eq!(commands[1].extensions, vec!["ps1"]);
@@ -744,12 +1090,20 @@ mod tests {
         assert!(commands[1].matches(&ps1));
         assert!(!commands[0].matches(&txt));
         assert!(!commands[0].matches(&dir));
-        assert!(!commands[0].matches(&Invocation {
+        assert!(commands[0].matches(&Invocation {
             scope: Scope::Multiple,
             base_dir: Some(PathBuf::from(r"C:\work")),
             selected: vec![
                 PathBuf::from(r"C:\work\a.ps1"),
                 PathBuf::from(r"C:\work\b.ps1"),
+            ],
+        }));
+        assert!(!commands[0].matches(&Invocation {
+            scope: Scope::Multiple,
+            base_dir: Some(PathBuf::from(r"C:\work")),
+            selected: vec![
+                PathBuf::from(r"C:\work\a.ps1"),
+                PathBuf::from(r"C:\work\b.txt"),
             ],
         }));
     }
@@ -768,7 +1122,7 @@ mod tests {
           ]
         }"#;
         let parsed: ConfigFile = serde_json::from_str(text).expect("valid JSON");
-        let (_, _, commands, warnings) = build_config(parsed, Path::new("."));
+        let (_, _, commands, warnings, _) = build_config(parsed, Path::new("."));
         assert!(commands.is_empty());
         assert!(warnings.iter().any(|warning| warning.contains("action")));
     }
@@ -782,7 +1136,7 @@ mod tests {
           ]
         }"#;
         let parsed: ConfigFile = serde_json::from_str(text).expect("valid config");
-        let (_, _, commands, _) = build_config(parsed, Path::new("."));
+        let (_, _, commands, _, _) = build_config(parsed, Path::new("."));
         assert_eq!(commands.len(), 1);
         assert_eq!(commands[0].id, "x");
     }
@@ -796,7 +1150,7 @@ mod tests {
           ]
         }"#;
         let parsed: ConfigFile = serde_json::from_str(text).expect("valid JSON");
-        let (_, _, commands, warnings) = build_config(parsed, Path::new("."));
+        let (_, _, commands, warnings, _) = build_config(parsed, Path::new("."));
         assert!(commands.is_empty());
         assert!(warnings
             .iter()

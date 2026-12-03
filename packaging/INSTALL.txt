@@ -5,7 +5,9 @@
    - 从 MSIX 签名中读取并校验发布证书（主体、代码签名用途、与 QuickTools.cer 一致）；
    - 需要时弹一次 UAC，把证书导入本机 TrustedPeople；
    - 如果存在旧证书，在同一次提权中清理之前版本遗留的 QuickTools 发布证书；
-   - 安装 QuickTools MSIX。
+   - 安装 QuickTools MSIX；
+   - 如果 %LOCALAPPDATA%\QuickTools\commands.json 不存在，写入默认示例配置；
+     并把 commands.md 与 commands.schema.json 复制到配置目录。
 3. 同一张证书重复安装不会再次导入；CI 的每个新版本可能使用新证书，更新时会新增一张并在同一次 UAC 中清理旧证书。
 4. 安装完成后，按提示重启资源管理器或注销/重新登录。
 5. 卸载：双击 uninstall.cmd。默认会用一次 UAC 批量移除当前用户和本机 TrustedPeople 中的所有 QuickTools 发布证书，但保留命令配置与日志；如需保留证书，可在 PowerShell 中运行 .\uninstall.ps1 -KeepCertificate。
@@ -19,12 +21,15 @@
   certificate.ps1                证书校验与状态辅助脚本
   cert-ops.ps1                   批量证书库操作辅助脚本（安装/卸载自动调用）
   commands.md                    命令配置与脚本手册
+  commands.schema.json           配置的 JSON Schema（编辑器补全与校验）
+  SHA256SUMS.txt                 MSIX 与证书的 SHA256 校验值
   LICENSE                        MIT 许可证
 
 配置：%LOCALAPPDATA%\QuickTools\commands.json
 日志：%LOCALAPPDATA%\QuickTools\logs\shell.log
 
-校验：GitHub Release 同时提供 SHA256SUMS.txt，可用于核对下载文件。
+校验：GitHub Release 同时提供 SHA256SUMS.txt，可用于核对下载的 installer ZIP；
+解压后也可以用包内的 SHA256SUMS.txt 核对 MSIX 和证书。
 
 安全说明：安装脚本会信任 MSIX 自带的签名证书，这只能保证安装包内部一致，不能证明发布者身份。
 请只从本项目的官方 GitHub Releases 下载安装包。安全敏感用户可以从源码构建。

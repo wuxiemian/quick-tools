@@ -10,10 +10,12 @@ pub mod launch;
 pub mod log;
 pub mod platform;
 pub mod script;
+pub mod template;
 
 pub use config::{
-    config_path, ensure_config_file, load_config, Action, CommandSpec, ErrorUi, Invocation,
-    LoadedConfig, Scope, ScriptMode, ScriptSpec,
+    config_dir, config_path, ensure_config_file, load_config, load_config_cached, Action,
+    CommandRequirements, CommandSpec, ErrorUi, Invocation, LoadedConfig, Scope, ScriptMode,
+    ScriptSpec,
 };
 pub use host::{HeadlessHost, Host};
 pub use launch::{execute, ExecutionContext};

@@ -5,7 +5,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use windows::core::{BOOL, GUID, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE, HGLOBAL, HWND, POINT};
-use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
     SetClipboardData,
@@ -14,18 +14,24 @@ use windows::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
 };
 use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT};
+use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
     DragQueryFileW, FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads,
     FOLDERID_LocalAppData, FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Profile,
     FOLDERID_ProgramData, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86, FOLDERID_Public,
-    FOLDERID_RoamingAppData, FOLDERID_StartMenu, FOLDERID_Startup, FOLDERID_Videos, ILFree,
-    SHChangeNotify, SHFileOperationW, SHGetKnownFolderPath, SHOpenFolderAndSelectItems,
-    SHParseDisplayName, DROPFILES, FOF_ALLOWUNDO, FOF_NOERRORUI, FOF_SILENT, FO_DELETE, HDROP,
-    KF_FLAG_DEFAULT, OFASI_EDIT, SHCNE_UPDATEDIR, SHCNE_UPDATEITEM, SHCNF_PATHW, SHFILEOPSTRUCTW,
+    FOLDERID_RoamingAppData, FOLDERID_StartMenu, FOLDERID_Startup, FOLDERID_Videos, FileOpenDialog,
+    IFileOpenDialog, ILFree, IShellItem, IShellItemArray, SHChangeNotify,
+    SHCreateItemFromParsingName, SHFileOperationW, SHGetKnownFolderPath,
+    SHOpenFolderAndSelectItems, SHParseDisplayName, Shell_NotifyIconW, DROPFILES, FOF_ALLOWUNDO,
+    FOF_NOERRORUI, FOF_SILENT, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM,
+    FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FO_DELETE, HDROP, KF_FLAG_DEFAULT, NIF_INFO, NIF_TIP,
+    NIIF_INFO, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, OFASI_EDIT, SHCNE_UPDATEDIR, SHCNE_UPDATEITEM,
+    SHCNF_PATHW, SHFILEOPSTRUCTW, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    MessageBoxW, IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK,
-    MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MESSAGEBOX_STYLE,
+    CreateWindowExW, DestroyWindow, MessageBoxW, HWND_MESSAGE, IDYES, MB_ICONERROR,
+    MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_TOPMOST,
+    MB_YESNO, MESSAGEBOX_STYLE, WS_POPUP,
 };
 
 fn wide(value: &str) -> Vec<u16> {
@@ -513,6 +519,174 @@ pub fn input_box(options: &InputDialogOptions) -> Result<Option<String>, String>
     } else {
         Ok(None)
     }
+}
+
+/// Options for the native file/folder picker.
+#[derive(Clone, Debug, Default)]
+pub struct PickerOptions {
+    pub title: String,
+    pub initial_dir: Option<PathBuf>,
+    /// `(display name, pattern)` pairs, e.g. `("文本文件", "*.txt;*.md")`.
+    pub filters: Vec<(String, String)>,
+    pub multiple: bool,
+    pub folder: bool,
+}
+
+fn shell_item_path(item: &IShellItem) -> Result<PathBuf, String> {
+    let raw = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }
+        .map_err(|error| format!("读取所选路径失败：{error}"))?;
+    if raw.is_null() {
+        return Err("所选路径为空".to_owned());
+    }
+    let text = unsafe { raw.to_string() }.map_err(|error| format!("所选路径无效：{error}"));
+    unsafe {
+        CoTaskMemFree(Some(raw.0 as *const c_void));
+    }
+    text.map(PathBuf::from)
+}
+
+/// Shows the native open dialog. Returns an empty list when the user cancels.
+pub fn pick_paths(options: &PickerOptions) -> Result<Vec<PathBuf>, String> {
+    unsafe {
+        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
+            .map_err(|error| format!("创建文件选择对话框失败：{error}"))?;
+
+        let mut flags = FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST;
+        if options.folder {
+            flags |= FOS_PICKFOLDERS;
+        } else {
+            flags |= FOS_FILEMUSTEXIST;
+        }
+        if options.multiple {
+            flags |= FOS_ALLOWMULTISELECT;
+        }
+        dialog
+            .SetOptions(flags)
+            .map_err(|error| format!("设置文件选择对话框选项失败：{error}"))?;
+
+        let title = if options.title.trim().is_empty() {
+            if options.folder {
+                "选择文件夹"
+            } else {
+                "选择文件"
+            }
+        } else {
+            options.title.trim()
+        };
+        let title_w = wide(title);
+        let _ = dialog.SetTitle(PCWSTR(title_w.as_ptr()));
+
+        if let Some(dir) = &options.initial_dir {
+            let dir_w = wide_path(dir);
+            if let Ok(folder) =
+                SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(dir_w.as_ptr()), None)
+            {
+                let _ = dialog.SetFolder(&folder);
+            }
+        }
+
+        let filter_names: Vec<Vec<u16>> =
+            options.filters.iter().map(|(name, _)| wide(name)).collect();
+        let filter_specs: Vec<Vec<u16>> =
+            options.filters.iter().map(|(_, spec)| wide(spec)).collect();
+        let specs: Vec<COMDLG_FILTERSPEC> = filter_names
+            .iter()
+            .zip(&filter_specs)
+            .map(|(name, spec)| COMDLG_FILTERSPEC {
+                pszName: PCWSTR(name.as_ptr()),
+                pszSpec: PCWSTR(spec.as_ptr()),
+            })
+            .collect();
+        if !specs.is_empty() {
+            dialog
+                .SetFileTypes(&specs)
+                .map_err(|error| format!("设置文件类型筛选失败：{error}"))?;
+        }
+
+        if let Err(error) = dialog.Show(None) {
+            // ERROR_CANCELLED: the user closed the dialog.
+            if error.code().0 == 0x8007_04C7u32 as i32 {
+                return Ok(Vec::new());
+            }
+            return Err(format!("打开文件选择对话框失败：{error}"));
+        }
+
+        let results: IShellItemArray = dialog
+            .GetResults()
+            .map_err(|error| format!("读取选择结果失败：{error}"))?;
+        let count = results
+            .GetCount()
+            .map_err(|error| format!("读取选择结果失败：{error}"))?;
+        let mut paths = Vec::new();
+        for index in 0..count {
+            let item = results
+                .GetItemAt(index)
+                .map_err(|error| format!("读取选择结果失败：{error}"))?;
+            paths.push(shell_item_path(&item)?);
+        }
+        Ok(paths)
+    }
+}
+
+fn write_wide(dest: &mut [u16], text: &str) {
+    let units: Vec<u16> = text
+        .encode_utf16()
+        .take(dest.len().saturating_sub(1))
+        .collect();
+    dest[..units.len()].copy_from_slice(&units);
+    dest[units.len()] = 0;
+}
+
+/// Shows a non-blocking-style balloon notification. The caller runs this on a
+/// worker thread, so the script is not blocked while the toast is visible.
+pub fn toast(text: &str, title: &str, duration_ms: u64) -> Result<(), String> {
+    let class = wide("STATIC");
+    let window_name = wide("QuickToolsToast");
+    let hwnd = unsafe {
+        CreateWindowExW(
+            windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE(0),
+            PCWSTR(class.as_ptr()),
+            PCWSTR(window_name.as_ptr()),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            Some(HWND_MESSAGE),
+            None,
+            None,
+            None,
+        )
+    }
+    .map_err(|error| format!("创建通知窗口失败：{error}"))?;
+
+    let mut data = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: NIF_INFO | NIF_TIP,
+        dwInfoFlags: NIIF_INFO,
+        ..Default::default()
+    };
+    write_wide(&mut data.szInfo, text);
+    write_wide(&mut data.szInfoTitle, title);
+    write_wide(&mut data.szTip, text);
+
+    let added = unsafe { Shell_NotifyIconW(NIM_ADD, &data) }.as_bool();
+    if !added {
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        return Err("系统拒绝显示通知".to_owned());
+    }
+    std::thread::sleep(std::time::Duration::from_millis(
+        duration_ms.clamp(1_000, 30_000),
+    ));
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_DELETE, &data);
+        let _ = DestroyWindow(hwnd);
+    }
+    Ok(())
 }
 
 /// Formats a fresh GUID as `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`.

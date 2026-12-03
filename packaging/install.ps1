@@ -44,6 +44,38 @@ function Find-QuickToolsPackage {
 $PackagePath = Find-QuickToolsPackage $PackagePath
 Unblock-File -Path $PackagePath -ErrorAction SilentlyContinue
 
+# installer ZIP 内的校验和覆盖 MSIX 与证书，防止包内文件被替换。
+$checksumsPath = Join-Path $scriptDir "SHA256SUMS.txt"
+if (Test-Path $checksumsPath) {
+    $verified = 0
+    $verifiedPackage = $false
+    foreach ($line in Get-Content $checksumsPath) {
+        if ($line -notmatch '^([0-9a-fA-F]{64})\s+\*?(.+)$') {
+            continue
+        }
+        $expected = $matches[1].ToLowerInvariant()
+        $name = $matches[2].Trim()
+        $candidate = Join-Path $scriptDir $name
+        if (-not (Test-Path $candidate)) {
+            throw "安装包缺少校验文件：$name"
+        }
+        $actual = (Get-FileHash $candidate -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($actual -ne $expected) {
+            throw "文件校验失败：$name（文件可能不完整或被替换）"
+        }
+        if ((Resolve-Path $candidate).Path -eq $PackagePath) {
+            $verifiedPackage = $true
+        }
+        $verified++
+    }
+    if ($verified -gt 0 -and -not $verifiedPackage) {
+        throw "所选 MSIX 不在安装包校验清单中，已停止安装。"
+    }
+    if ($verified -gt 0) {
+        Write-Host "安装包校验通过（$verified 个文件）。"
+    }
+}
+
 # 只从 MSIX 签名中读取并校验发布证书，不依赖用户手动导入 .cer。
 $certificate = Get-QuickToolsSignerCertificate -PackagePath $PackagePath
 
@@ -220,6 +252,21 @@ try {
         }
         catch {
             Write-Warning "未能复制命令手册：$($_.Exception.Message)"
+        }
+    }
+
+    $schemaSource = Join-Path $package.InstallLocation "docs\commands.schema.json"
+    if (-not (Test-Path $schemaSource)) {
+        $schemaSource = Join-Path $scriptDir "commands.schema.json"
+    }
+    if (Test-Path $schemaSource) {
+        $schemaPath = Join-Path $configDir "commands.schema.json"
+        try {
+            Copy-Item $schemaSource $schemaPath -Force
+            Write-Host "配置结构定义：$schemaPath"
+        }
+        catch {
+            Write-Warning "未能复制配置结构定义：$($_.Exception.Message)"
         }
     }
 
