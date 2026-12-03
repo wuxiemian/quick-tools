@@ -1,12 +1,39 @@
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::{Path, PathBuf};
+use windows::Win32::System::SystemInformation::GetLocalTime;
 
-fn log_path() -> std::path::PathBuf {
-    crate::config::config_path()
-        .parent()
-        .map(|dir| dir.join("logs").join("shell.log"))
-        .unwrap_or_else(|| std::env::temp_dir().join("QuickTools-shell.log"))
+/// Rotate once the log grows beyond this size. One previous file is kept.
+const MAX_LOG_BYTES: u64 = 1024 * 1024;
+
+fn log_path() -> PathBuf {
+    crate::config::config_dir().join("logs").join("shell.log")
+}
+
+fn local_timestamp() -> String {
+    let time = unsafe { GetLocalTime() };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}",
+        time.wYear,
+        time.wMonth,
+        time.wDay,
+        time.wHour,
+        time.wMinute,
+        time.wSecond,
+        time.wMilliseconds
+    )
+}
+
+fn rotate_if_needed(path: &Path) {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return;
+    };
+    if metadata.len() < MAX_LOG_BYTES {
+        return;
+    }
+    let backup = path.with_extension("log.1");
+    let _ = std::fs::remove_file(&backup);
+    let _ = std::fs::rename(path, &backup);
 }
 
 pub fn write(level: &str, message: &str) {
@@ -14,12 +41,9 @@ pub fn write(level: &str, message: &str) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0);
+    rotate_if_needed(&path);
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(file, "[{timestamp}] [{level}] {message}");
+        let _ = writeln!(file, "[{}] [{level}] {message}", local_timestamp());
     }
 }
 

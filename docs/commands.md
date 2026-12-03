@@ -1,6 +1,6 @@
 # QuickTools 配置与脚本手册
 
-本文档说明 `commands.json` 的完整结构、内置脚本对象、Rhai 语法和常用案例。配置文件每次打开右键菜单时重新读取；保存后不需要重启资源管理器。
+本文档说明 `commands.json` 的完整结构、内置脚本对象、Rhai 语法和常用案例。配置文件每次打开右键菜单时重新读取（按修改时间和大小缓存）；保存后不需要重启资源管理器。`commands.schema.json` 是与本文档同步的 JSON Schema，可在 VS Code 等编辑器中获得补全和校验。
 
 > 提示：修改 `commands.json` 等同于允许 QuickTools 执行其中的程序或脚本。请只修改自己的用户目录下的配置。
 
@@ -15,6 +15,8 @@
 ```
 
 脚本文件可以放在同一目录（推荐 `%LOCALAPPDATA%\QuickTools\scripts\`），在 `action.file` 中填写相对于配置文件的路径。
+
+测试或便携场景可以用环境变量覆盖位置：`QUICKTOOLS_CONFIG_DIR` 指定配置目录，`QUICKTOOLS_CONFIG_FILE` 直接指定配置文件（优先级更高）。
 
 ### 1.1 顶层结构
 
@@ -39,12 +41,35 @@
 | 字段 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
 | `id` | 字符串 | 是 | 唯一标识；重复时后一条覆盖前一条并记录警告。 |
-| `title` | 字符串 | 是 | 菜单显示文字。 |
+| `title` | 字符串 | 是 | 菜单显示文字，支持占位符（见下文）。 |
+| `description` | 字符串 | 否 | 鼠标悬停提示（tooltip），支持与 `title` 相同的占位符。 |
 | `icon` | 字符串 | 否 | 可执行文件名、绝对路径或 `dll,索引`（如 `shell32.dll,3`）。为空时显示 QuickTools 图标。 |
 | `scopes` | 字符串数组 | 否 | `directory`、`background`、`drive`、`file`、`multiple`；缺省为前三个。 |
-| `extensions` | 字符串/字符串数组 | 否 | 扩展名过滤，如 `"ps1"` 或 `["ps1", ".psm1"]`（大小写、前导点不敏感）。需要 `scopes` 包含 `file`；只对单个文件生效，多选时隐藏。 |
-| `order` | 数字 | 否 | 越小越靠前，缺省 `100`。 |
+| `extensions` | 字符串/字符串数组 | 否 | 扩展名过滤，如 `"ps1"` 或 `["ps1", ".psm1"]`（大小写、前导点不敏感）。需要 `scopes` 包含 `file` 或 `multiple`；多选时要求每个选中项都匹配才显示。 |
+| `group` | 字符串 | 否 | 分组名。`group` 相同的命令收进同一个二级子菜单，组内仍按 `order` 排列。 |
+| `requiresProgram` | 字符串/字符串数组 | 否 | 运行条件：这些程序必须能在 PATH/App Paths 中找到，否则菜单中隐藏该命令。 |
+| `requiresEnv` | 字符串/字符串数组 | 否 | 运行条件：这些环境变量必须存在。 |
+| `requiresPath` | 字符串/字符串数组 | 否 | 运行条件：这些路径必须存在。支持 `%VAR%`；相对路径按 `commands.json` 所在目录解析。 |
+| `order` | 数字 | 否 | 越小越靠前，缺省 `100`。组内排序同样使用该值。 |
 | `action` | 对象/字符串 | 是 | 动作定义，见下文。 |
+
+未知字段不会导致整份配置失效：QuickTools 会写一条警告并忽略该字段（`action` 内部的未知字段同样如此）。可以运行 `--check-config` 查看警告。
+
+菜单项标题和提示中的占位符与 `run.arguments` 相同：
+
+| 占位符 | 含义 |
+| --- | --- |
+| `{path}` | 当前目录（右键空白处、文件夹或驱动器根目录）；文件右键时为文件所在目录。 |
+| `{name}` | 当前目录名。 |
+| `{parent}` | 当前目录的上级目录。 |
+| `{file}` | 第一个选中项的完整路径。 |
+| `{fileName}` | 第一个选中项的名称。 |
+| `{stem}` | 第一个选中项去掉扩展名的名称。 |
+| `{extension}`（或 `{ext}`） | 第一个选中项的扩展名（不含点）。 |
+| `{count}` | 选中项数量。 |
+| `{files}` | 所有选中项路径，以空格连接。 |
+
+占位符替换是单遍的：插入的路径或文件名即使包含 `{name}` 之类的文字，也不会被再次展开。未知占位符保持原样。
 
 图标首次成功解析后会缓存到 `%LOCALAPPDATA%\QuickTools\icon-cache`。之后即使源文件被移动或
 删除，菜单也会继续使用缓存；修改 `icon` 字段后会重新解析并生成新的缓存。如果首次使用时
@@ -73,8 +98,21 @@
 | 字段 | 说明 |
 | --- | --- |
 | `executable` | 程序名（按 PATH/App Paths 查找）或绝对路径。 |
-| `arguments` | 参数数组。支持 `{path}`（当前目录）、`{name}`（当前目录名）、`{parent}`（当前目录的上级）、`{file}`（选中项完整路径）、`{fileName}`（选中项名称）占位符。 |
+| `arguments` | 参数数组，必须全部是字符串。支持通用占位符（见 1.2）。单独作为一项的 `{files}` 会展开成每个选中项一个参数，适合 `cmd /c` 之类的命令；写在其他文本中的 `{files}` 则用空格连接。 |
 | `elevated` | `true` 时通过 `runas` 启动（UAC），菜单图标会自动合成盾牌。 |
+| `errorUi` | `log`（默认）只写日志；`dialog` 在启动失败时弹出错误对话框。 |
+
+```json
+{
+  "type": "run",
+  "executable": "Code.exe",
+  "arguments": ["-g", "{files}"],
+  "elevated": false,
+  "errorUi": "dialog"
+}
+```
+
+上面的配置在多选时会把每个文件作为一个独立参数传给 VS Code。
 
 #### `script`：执行 Rhai 脚本
 
@@ -106,8 +144,16 @@
 | `mode` | 否 | `inline`（默认）或 `background`。 |
 | `timeoutMs` | 否 | 墙钟超时。`inline` 默认 2000，最大 10000；`background` 默认 60000，最大 600000。`background` 设为 `0` 表示不限制墙钟时间（Rhai 操作数上限仍然有效）。等待用户关闭 `ui.alert` / `ui.confirm` / `ui.input` 对话框的时间不计入超时。 |
 | `errorUi` | 否 | `log`（默认）只写日志；`dialog` 额外弹出错误对话框。 |
+| `params` | 否 | 传递给脚本的对象，脚本中通过 `system.params` 读取。值可以是任意 JSON 类型。 |
 
 `source` 和 `file` 同时存在时优先使用 `source`，并记录警告。脚本在加载配置时读取，因此修改脚本文件后，下次打开菜单生效。
+
+脚本可以使用 Rhai 的 `import`：
+
+- 由 `file` 加载的脚本，从脚本文件所在目录导入；
+- 内联脚本从 `commands.json` 所在目录导入。
+
+例如 `import "helper" as helper;` 会加载同目录下的 `helper.rhai`，然后调用 `helper::函数名(...)`。出于兼容性考虑，`eval` 仍然禁用。配置缓存会检查脚本文件的修改时间和大小，修改后自动重新读取；`import` 的模块在每次执行脚本时由 Rhai 从磁盘加载。
 
 > 文件夹创建不是独立动作类型。需要“新建文件夹并进入重命名”时，在 `script` 中组合
 > `fs.newFolder` 和 `ui.beginRename`：
@@ -144,7 +190,7 @@
 
 - 适合 `proc.runSync`、构建、下载、`git clone` 等耗时任务；
 - **不能**调用 `ui.beginRename`（没有可用的 Explorer 视图）；
-- 可以调用 `ui.select`、`ui.notify`、`ui.input` 等；
+- 可以调用 `ui.select`、`ui.notify`、`ui.input`、`ui.pickFile`、`ui.toast` 等；
 - 超时默认 60 秒，可设置到 600 秒，或设为 0 不限制墙钟时间。
 
 ---
@@ -241,6 +287,9 @@ if !proc.hasProgram("git") {
 | `localAppData` | Path | `%LOCALAPPDATA%`。 |
 | `homeDir` | Path | 当前用户主目录。 |
 | `tempDir` | Path | 系统临时目录。 |
+| `commandId` | string | 当前命令的 `id`。 |
+| `commandTitle` | string | 当前命令的原始 `title`（未展开占位符）。 |
+| `params` | map | `action.params` 与运行时参数合并后的对象；可以直接访问 `system.params.name`。 |
 
 #### 方法
 
@@ -253,6 +302,9 @@ if !proc.hasProgram("git") {
 | `timestamp()` | i64 | 当前 Unix 毫秒时间戳。 |
 | `expand(text)` | string | 展开 `%VAR%` 形式的环境变量。 |
 | `folder(name)` | Path | 获取 Windows 已知文件夹，会遵循 OneDrive 等重定向。名称大小写不敏感。 |
+| `jsonParse(text)` | 任意 | 把 JSON 文本解析为 Rhai 值（对象、数组、字符串、数字、布尔、`()`）。 |
+| `jsonStringify(value)` | string | 把 Rhai 值序列化为紧凑 JSON。 |
+| `jsonStringify(value, pretty)` | string | `pretty: true` 时输出带缩进的多行 JSON。 |
 
 `folder` 支持的名称：`desktop`、`downloads`、`documents`、`pictures`、`music`、`videos`、
 `startup`、`startMenu`、`programFiles`、`programFilesX86`、`programData`、`public`、
@@ -283,6 +335,10 @@ let backup = downloads.join("backup");
 | `newFolder(name, options)` | Path | 同上。`options`：`parent`（Path/string）、`unique`（bool，默认 true）。 |
 | `mkdir(path)` | Path | 递归创建目录（等同 `create_dir_all`）。 |
 | `list(path)` | Path[] | 列出直接子项，按名称排序；最多 10000 项。 |
+| `walk(path)` | Path[] | 递归遍历目录。默认包含文件和目录，最多 10000 项。 |
+| `walk(path, options)` | Path[] | `options`：`recursive`（默认 true）、`maxDepth`（默认 32，最大 64）、`includeFiles`（默认 true）、`includeDirs`（默认 true）、`followLinks`（默认 false）。 |
+| `glob(pattern)` | Path[] | 在 `system.baseDir` 下按通配符查找。`*`、`?` 不跨目录，`**` 跨目录，大小写不敏感。 |
+| `glob(pattern, options)` | Path[] | `options.root` 指定搜索根目录；不指定时使用 `system.baseDir`。 |
 | `fileName(path)` | string | 文件名（含扩展名）。 |
 | `parent(path)` | Path | 上级目录。 |
 | `absolute(path)` | Path | 将相对路径解析为基于 `baseDir` 的路径。 |
@@ -319,21 +375,77 @@ system.log("修改时间：" + info.modifiedMs);
 | `newFile(name, content)` | Path | 创建文件并写入 UTF-8 内容；默认不覆盖已有文件。 |
 | `newFile(name, content, options)` | Path | `options`：`parent`、`overwrite`（默认 false）。 |
 | `newFile(name, options)` | Path | 创建空文件，可指定 `parent`/`overwrite`。 |
-| `readText(path)` | string | 按 UTF-8 读取文本，最大 8 MiB。 |
-| `writeText(path, text)` | Path | 写入文本（覆盖），自动创建父目录，最大 8 MiB。 |
-| `appendText(path, text)` | Path | 追加文本，自动创建父目录。 |
+| `readText(path)` | string | 读取文本，自动识别 UTF-8 BOM、UTF-16 LE/BE BOM；没有 BOM 时先按 UTF-8，失败后按系统 ANSI 代码页。最大 8 MiB。 |
+| `readText(path, options)` | string | `options.encoding` 强制使用指定编码，见下表。 |
+| `writeText(path, text)` | Path | 以 UTF-8（无 BOM）写入文本并覆盖原内容，自动创建父目录，最大 8 MiB。 |
+| `writeText(path, text, options)` | Path | `options.encoding` 指定写入编码。 |
+| `readBytes(path)` | Blob | 读取二进制内容，最大 8 MiB。结果支持 `.len`、`.to_array()`、`.as_string()` 等 Blob 操作。 |
+| `writeBytes(path, bytes)` | Path | 写入二进制内容，自动创建父目录，最大 8 MiB。 |
+| `hash(path)` | string | 计算文件的 SHA-256，返回小写十六进制。 |
+| `hash(path, algorithm)` | string | 指定 `sha256`（默认）或 `sha512`；大小写、连字符不敏感。 |
+| `appendText(path, text)` | Path | 追加 UTF-8 文本，自动创建父目录。 |
+
+`encoding` 可选值：
+
+| 值 | 说明 |
+| --- | --- |
+| `auto` | 仅用于读取：按 BOM → UTF-8 → ANSI 的顺序判断。 |
+| `utf8` | UTF-8，无 BOM。 |
+| `utf8bom` | 带 BOM 的 UTF-8。 |
+| `utf16le` | UTF-16 小端；写入时包含 BOM。 |
+| `utf16be` | UTF-16 大端；写入时包含 BOM。 |
+| `ansi` | 系统当前 ANSI 代码页（`GetACP`）；无法表示的字符会报错。 |
+
+```rhai
+let raw = fs.readBytes("data.bin");
+if raw.len > 1024 * 1024 {
+    throw "文件太大";
+}
+
+fs.writeText("config.ini", "[main]\n", #{ encoding: "utf8bom" });
+fs.writeText("legacy.txt", "中文", #{ encoding: "ansi" });
+let text = fs.readText("legacy.txt", #{ encoding: "ansi" });
+
+system.log("sha256=" + fs.hash("data.bin"));
+system.log("sha512=" + fs.hash("data.bin", "sha512"));
+```
 
 #### 复制、移动、删除、回收
 
 | 方法 | 返回 | 说明 |
 | --- | --- | --- |
-| `copy(from, to)` | Path | 复制单个文件（源必须是文件）。 |
-| `copyDir(from, to)` | Path | 递归复制目录。 |
+| `copy(from, to)` | Path | 复制单个文件（源必须是文件）。目标已存在时默认报错。 |
+| `copy(from, to, options)` | Path | `options.conflict` 指定冲突策略。 |
+| `copyDir(from, to)` | Path | 递归复制目录。目标已存在时默认报错。 |
+| `copyDir(from, to, options)` | Path | `options.conflict` 指定冲突策略；`overwrite` 时合并到已有目录。 |
 | `move(from, to)` | Path | 移动文件或目录；跨卷时自动退化为复制 + 删除源。 |
+| `move(from, to, options)` | Path | `options.conflict` 指定冲突策略；目录合并时使用 `overwrite` 语义。 |
 | `removeFile(path)` | () | 删除文件。 |
 | `removeDir(path)` | () | 删除空目录。 |
 | `removeDirAll(path)` | () | 递归删除目录及其内容。**请谨慎使用。** |
 | `recycle(paths)` | () | 移入回收站。`paths` 可以是单个路径或 Path[]，相对路径基于 `baseDir`。 |
+
+`conflict` 冲突策略：
+
+| 值 | 行为 |
+| --- | --- |
+| `error`（默认） | 目标已存在时返回错误，不修改任何文件。 |
+| `overwrite` | 覆盖文件；目录会合并，同名文件被替换。 |
+| `rename` | 自动改用 `名称 (2).ext`、`名称 (3).ext`…，不会覆盖已有文件。 |
+
+安全限制：
+
+- 源和目标相同时直接报错，避免 `fs.copy` 把文件写到自身导致截断；
+- `copyDir` / `move` 不能把文件夹放进它自己的子目录，否则会无限递归，脚本会收到错误；
+- 路径判断会规范化 `/`、`\`、`.` 和 `..`，并且大小写不敏感。
+
+```rhai
+// 复制并自动改名，不覆盖已有文件
+let backup = fs.copy("data.json", "data.backup.json", #{ conflict: "rename" });
+
+// 把整个目录合并到已有备份目录
+fs.copyDir(system.baseDir, system.folder("documents").join("backup"), #{ conflict: "overwrite" });
+```
 
 `recycle` 通过 Windows Shell 执行，支持文件和目录；dry-run 下只记录日志。回收站不可用、
 文件过大或位于不支持回收站的位置时，Windows 可能提示是否永久删除；需要无条件永久删除时
@@ -406,6 +518,7 @@ proc.run(program, args, options)
 | `hidden` | bool | true | 使用 `CREATE_NO_WINDOW`，不显示控制台窗口。 |
 | `newConsole` | bool | false | 使用 `CREATE_NEW_CONSOLE` 打开新控制台。 |
 | `env` | map | 无 | 追加/覆盖环境变量，例如 `#{ FOO: "bar" }`。 |
+| `input` | string | 无 | 写入子进程 stdin 的文本；写完后关闭 stdin。适合向 `findstr`、脚本等提供输入。 |
 
 `Process` 句柄：
 
@@ -511,6 +624,35 @@ proc.shellVerb("WeTypeFileTransfer", system.selected[0]);
 | `inputResult(prompt, default)` | map | 同上，第二个参数是初始文本。 |
 | `inputResult(prompt, options)` | map | 同上。 |
 | `refresh(path)` | () | 通知资源管理器刷新该路径。 |
+| `pickFile()` / `pickFile(options)` | map | 打开系统文件选择器，返回 `#{ ok: bool, path: Path, paths: Path[], dryRun: bool }`。 |
+| `pickFiles()` / `pickFiles(options)` | map | 多选文件，`options.multiple` 强制为 true。 |
+| `pickFolder()` / `pickFolder(options)` | map | 选择文件夹，返回结构同上。 |
+| `toast(text)` | () | 显示 Windows 通知气泡，不阻塞脚本。 |
+| `toast(text, options)` | () | `options.title`（默认 `QuickTools`）、`options.durationMs`（默认 5000，范围 1000–30000）。 |
+
+选择器的 `options`：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `title` | string | 对话框标题。 |
+| `initialDir` | Path/string | 初始目录，相对于 `system.baseDir`。 |
+| `filters` | 数组 | 每项是 `"*.txt"` 或 `#{ name: "文本", pattern: "*.txt" }`。 |
+| `multiple` | bool | 是否允许多选；`pickFiles` 始终为 true。 |
+
+```rhai
+let picked = ui.pickFiles(#{ title: "选择源文件", filters: ["*.log", #{ name: "文本", pattern: "*.txt" }] });
+if picked.ok {
+    for path in picked.paths {
+        system.log("选中：" + path.path);
+    }
+} else if !picked.dryRun {
+    ui.notify("已取消");
+}
+
+ui.toast("处理完成", #{ title: "QuickTools", durationMs: 3000 });
+```
+
+dry-run 下选择器不会弹出，返回 `ok: false`、`dryRun: true`；`toast` 只写日志。选择器等待用户操作的时间不计入脚本超时。
 
 剪贴板说明：
 
@@ -602,7 +744,8 @@ dry-run 下所有 UI 操作只写日志：不弹窗、不打开窗口、不写�
 | 剪贴板文件列表 | 最多 10000 个路径 |
 | 输入框文本 | 最多 32767 个 UTF-16 代码单元（约 32K 字符） |
 | 进程输出捕获 | 每个流 1 MiB，超出继续排空但不保存 |
-| 脚本导入 | 不支持 `import` / `eval` |
+| 目录遍历 | `walk` / `glob` 最多 10000 项 |
+| 脚本导入 | 支持 `import`（内联脚本从配置目录、文件脚本从脚本目录解析）；`eval` 禁用 |
 
 说明：
 
@@ -852,15 +995,43 @@ ui.select(dir);
 ### 6.10 dry-run 检查
 
 ```powershell
+# 查看实际加载的命令（--json 便于脚本处理）
+QuickToolsLauncher.exe --list
+QuickToolsLauncher.exe --list --json
+
+# 校验 JSON、脚本语法，并检查图标来源
+QuickToolsLauncher.exe --check-config --check-icons
+
 # 只打印将要执行的操作
-.\target\release\QuickToolsLauncher.exe --command new-project --path D:\workspace\demo --dry-run
+QuickToolsLauncher.exe --command new-project --path D:\workspace\demo --dry-run
 
-# 校验 JSON 与脚本语法
-.\target\release\QuickToolsLauncher.exe --check-config
+# 给命令传参数（脚本中通过 system.params 读取）
+QuickToolsLauncher.exe --command new-project --path D:\workspace\demo --param name=demo --dry-run
 
-# 查看实际加载的命令
-.\target\release\QuickToolsLauncher.exe --list
+# 使用临时配置文件
+QuickToolsLauncher.exe --config D:\test\commands.json --list
+
+# 打开配置/日志
+QuickToolsLauncher.exe --open-config
+QuickToolsLauncher.exe --open-log
+
+QuickToolsLauncher.exe --version
 ```
+
+| 选项 | 说明 |
+| --- | --- |
+| `--list [--json]` | 列出命令；`--json` 输出完整字段（包括 requirements、group、action）。 |
+| `--check-config` | 校验配置与脚本语法；运行条件不满足时输出提示。 |
+| `--check-icons` | 检查 `icon` 是否能解析为文件或程序。 |
+| `--init-config` | 创建默认配置文件并输出路径。 |
+| `--command <id>` | 执行指定命令，需要配合 `--path` / `--scope`。 |
+| `--path <路径>` | 模拟右键的路径；缺省为当前目录。 |
+| `--scope <scope>` | 覆盖自动推断的作用域。 |
+| `--param key=value` | 向脚本传入参数；可重复，值始终是字符串。 |
+| `--dry-run` | 跳过写入、进程启动和 UI 操作，只记录日志。 |
+| `--config <文件>` | 使用指定配置文件。 |
+| `--open-config` / `--open-log` | 用默认程序打开配置文件 / 日志。 |
+| `--version` | 输出版本。 |
 
 ### 6.11 用 pwsh 打开 .ps1
 
@@ -956,14 +1127,69 @@ if !token.ok { throw "已取消"; }
 
 `ui.input` 取消时返回空字符串；`ui.inputResult` 的 `ok` 才是可靠的取消判断。
 
+### 6.14 条件显示、分组和动态标题
+
+下面的命令只在安装了 VS Code 时出现，放在“开发工具”子菜单下，并在多选时显示选中数量：
+
+```json
+{
+  "id": "open-in-code",
+  "title": "用 VS Code 打开（{count} 项）",
+  "description": "在 VS Code 中打开选中的文件",
+  "icon": "Code.exe",
+  "group": "开发工具",
+  "scopes": ["file", "multiple"],
+  "requiresProgram": "Code.exe",
+  "order": 10,
+  "action": {
+    "type": "run",
+    "executable": "Code.exe",
+    "arguments": ["-g", "{files}"],
+    "errorUi": "dialog"
+  }
+}
+```
+
+`requiresProgram` / `requiresEnv` / `requiresPath` 不满足时，命令不会出现在菜单里；`--check-config`
+会给出提示。`group` 相同的命令会自动收进同一个二级子菜单。
+
+### 6.15 按通配符批量备份
+
+`fs.glob` 支持 `**` 递归匹配；`conflict: "rename"` 保证同名文件不会被覆盖。
+
+```json
+{
+  "id": "backup-logs",
+  "title": "备份日志文件",
+  "icon": "shell32.dll,3",
+  "scopes": ["directory", "background", "drive"],
+  "order": 80,
+  "action": {
+    "type": "script",
+    "mode": "background",
+    "source": [
+      "let dir = fs.newFolder(\"logs-backup\");",
+      "let logs = fs.glob(\"**/*.log\");",
+      "for path in logs {",
+      "    fs.copy(path, dir.join(path.name), #{ conflict: \"rename\" });",
+      "}",
+      "ui.toast(\"已备份 \" + logs.len + \" 个日志文件\");",
+      "ui.refresh(system.baseDir);"
+    ]
+  }
+}
+```
+
 ---
 
 ## 7. 故障排查
 
 | 现象 | 处理 |
 | --- | --- |
-| 菜单没有出现命令 | 检查 `scopes` 是否包含当前右键位置、`extensions` 是否匹配文件扩展名；运行 `--list` 查看实际加载结果。 |
-| `.ps1` 文件没有 pwsh 命令 | 确认 `scopes` 包含 `file`、`extensions` 包含 `ps1`；扩展名过滤只对单个文件生效，多选时该命令会隐藏。 |
+| 菜单没有出现命令 | 检查 `scopes` 是否包含当前右键位置、`extensions` 是否匹配文件扩展名、`requiresProgram` / `requiresEnv` / `requiresPath` 是否满足；运行 `--check-config` 或 `--list` 查看实际加载结果。 |
+| `.ps1` 文件没有 pwsh 命令 | 确认 `scopes` 包含 `file`、`extensions` 包含 `ps1`。多选时还需要 `scopes` 包含 `multiple`，并且所有选中项都匹配扩展名。 |
+| 图标显示为默认图标 | 运行 `--check-icons` 查看无法解析的图标来源；图标首次解析成功后会缓存，修改 `icon` 后缓存会自动失效。 |
+| 命令没有分组 | 确认 `group` 字段拼写一致；相同 `group` 的命令才会进入同一个子菜单。 |
 | 修改配置不生效 | QuickTools 每次打开菜单重新读取配置；确认编辑的是 `%LOCALAPPDATA%\QuickTools\commands.json`。 |
 | JSON 报错 | 菜单会回退到内置默认配置，并写警告日志；运行 `--check-config` 查看具体位置。 |
 | 脚本语法错误 | 运行 `--check-config`；脚本文件路径相对于配置目录。 |

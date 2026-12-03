@@ -15,7 +15,7 @@ use std::collections::HashSet;
 use std::io::Read;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 use windows::core::{BOOL, GUID, PCWSTR};
 use windows::Win32::Graphics::GdiPlus::{
@@ -144,7 +144,7 @@ pub(crate) fn cached_icon(icon: &str) -> String {
 /// Removes stale cache files at most once per day. Called from
 /// `EnumSubCommands`, never from `GetIcon`, so opening the menu repeatedly does
 /// not rescan the cache directory.
-pub(crate) fn cleanup_periodically(commands: &[CommandSpec]) {
+pub(crate) fn cleanup_periodically(commands: &[Arc<CommandSpec>]) {
     let Some(cache_dir) = cache_dir() else {
         return;
     };
@@ -165,8 +165,7 @@ pub(crate) fn cleanup_periodically(commands: &[CommandSpec]) {
 }
 
 pub(crate) fn cache_dir() -> Option<PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")?;
-    Some(PathBuf::from(base).join("QuickTools").join("icon-cache"))
+    Some(quicktools_core::config_dir().join("icon-cache"))
 }
 
 /// Splits `"file.dll,3"` into its path and icon index.
@@ -467,7 +466,7 @@ fn wide_path(path: &Path) -> Vec<u16> {
 
 #[cfg(test)]
 mod tests {
-    use super::{cache_dir, cache_file_name, cache_key, cached_icon, split_icon};
+    use super::{cache_file_name, cache_key, cached_icon, split_icon};
     use std::path::Path;
 
     #[test]
@@ -496,9 +495,7 @@ mod tests {
 
     #[test]
     fn caches_an_icon_before_its_source_disappears() {
-        if cache_dir().is_none() {
-            return;
-        }
+        crate::test_config_dir();
         let source = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..")

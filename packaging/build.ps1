@@ -54,7 +54,7 @@ if ($neededAssets | Where-Object { -not (Test-Path $_) }) {
 Write-Host "== 2/6 编译 Rust（静态 CRT） =="
 Push-Location $root
 try {
-    & cargo build --release --manifest-path (Join-Path $root "Cargo.toml")
+    & cargo build --release --locked --manifest-path (Join-Path $root "Cargo.toml")
     if ($LASTEXITCODE -ne 0) {
         throw "cargo build 失败。"
     }
@@ -77,6 +77,7 @@ Copy-Item (Join-Path $assets "*") (Join-Path $layout "Assets")
 Copy-Item $manifestPath (Join-Path $layout "AppxManifest.xml")
 Copy-Item (Join-Path $scriptDir "default-commands.json") $layout
 Copy-Item (Join-Path $root "docs\commands.md") (Join-Path $layout "docs")
+Copy-Item (Join-Path $root "docs\commands.schema.json") (Join-Path $layout "docs")
 Copy-Item (Join-Path $root "LICENSE") $layout
 
 Write-Host "== 4/6 打包 MSIX =="
@@ -163,21 +164,36 @@ Copy-Item (Join-Path $scriptDir "install.cmd") $bundleDir
 Copy-Item (Join-Path $scriptDir "uninstall.cmd") $bundleDir
 Copy-Item (Join-Path $scriptDir "INSTALL.txt") $bundleDir
 Copy-Item (Join-Path $root "docs\commands.md") (Join-Path $bundleDir "commands.md")
+Copy-Item (Join-Path $root "docs\commands.schema.json") (Join-Path $bundleDir "commands.schema.json")
 Copy-Item (Join-Path $root "LICENSE") $bundleDir
 
-Compress-Archive -Path (Join-Path $bundleDir "*") -DestinationPath $zipPath -CompressionLevel Optimal
-Remove-Item $bundleDir -Recurse -Force
-
-$hashPath = Join-Path $outDir "SHA256SUMS.txt"
-$hashLines = @(
+# 安装包内部校验和：用于验证 ZIP 里的 MSIX 与证书没有被替换。
+$bundleHashPath = Join-Path $bundleDir "SHA256SUMS.txt"
+$bundleHashLines = @(
     $packagePath,
-    $zipPath,
     $certificateFile
 ) | ForEach-Object {
     $hash = (Get-FileHash $_ -Algorithm SHA256).Hash.ToLowerInvariant()
     "$hash  $([System.IO.Path]::GetFileName($_))"
 }
-Set-Content -Path $hashPath -Value $hashLines -Encoding ASCII
+[System.IO.File]::WriteAllText(
+    $bundleHashPath,
+    (($bundleHashLines -join "`n") + "`n"),
+    [System.Text.Encoding]::ASCII)
+
+Compress-Archive -Path (Join-Path $bundleDir "*") -DestinationPath $zipPath -CompressionLevel Optimal
+Remove-Item $bundleDir -Recurse -Force
+
+# Release 级校验和只覆盖实际发布的 ZIP；MSIX/证书的校验和在 ZIP 内部。
+$hashPath = Join-Path $outDir "SHA256SUMS.txt"
+$hashLines = @($zipPath) | ForEach-Object {
+    $hash = (Get-FileHash $_ -Algorithm SHA256).Hash.ToLowerInvariant()
+    "$hash  $([System.IO.Path]::GetFileName($_))"
+}
+[System.IO.File]::WriteAllText(
+    $hashPath,
+    (($hashLines -join "`n") + "`n"),
+    [System.Text.Encoding]::ASCII)
 
 Write-Host ""
 Write-Host "构建完成：$packagePath"

@@ -40,6 +40,25 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-
 
+      - name: Check formatting
+        shell: pwsh
+        run: cargo fmt --all -- --check
+
+      - name: Check versions
+        shell: pwsh
+        run: |
+          $workspaceVersion = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"$').Matches[0].Groups[1].Value
+          $manifest = [xml](Get-Content packaging/AppxManifest.xml -Raw)
+          $packageVersion = $manifest.Package.Identity.Version
+          $expected = "$workspaceVersion.0"
+          if ($packageVersion -ne $expected) {
+            throw "AppxManifest.xml 版本 $packageVersion 与 Cargo.toml 版本 $workspaceVersion 不一致（期望 $expected）。"
+          }
+
+      - name: Clippy
+        shell: pwsh
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
       - name: Test
         shell: pwsh
         run: cargo test --workspace --locked
