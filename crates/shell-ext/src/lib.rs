@@ -8,6 +8,7 @@
 #![allow(non_snake_case)]
 
 mod badge;
+mod icons;
 
 use quicktools_core::log;
 use quicktools_core::{
@@ -107,7 +108,7 @@ fn module_dir() -> Option<PathBuf> {
         .clone()
 }
 
-fn package_icon_path() -> String {
+pub(crate) fn package_icon_path() -> String {
     module_dir()
         .map(|dir| {
             dir.join("Assets")
@@ -118,7 +119,7 @@ fn package_icon_path() -> String {
         .unwrap_or_default()
 }
 
-fn resolve_icon(icon: &str) -> String {
+pub(crate) fn resolve_icon(icon: &str) -> String {
     let icon = icon.trim();
     if icon.is_empty() {
         return package_icon_path();
@@ -635,6 +636,8 @@ impl IExplorerCommand_Impl for RootCommand_Impl {
             }
         }
 
+        icons::cleanup_periodically(&config.commands);
+
         let mut specs = config.commands.clone();
         specs.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.title.cmp(&b.title)));
 
@@ -682,7 +685,7 @@ impl IExplorerCommand_Impl for SubCommand_Impl {
     }
 
     fn GetIcon(&self, _items: Ref<IShellItemArray>) -> Result<PWSTR> {
-        let icon = resolve_icon(&self.spec.icon);
+        let icon = icons::cached_icon(&self.spec.icon);
         let icon = if self.spec.is_elevated() {
             badge::icon_with_shield(&icon).unwrap_or(icon)
         } else {

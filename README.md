@@ -145,6 +145,10 @@ quick-tools/
 - 需要提权的 `run` 命令（`elevated: true`）会在 `GetIcon` 中把系统 UAC 盾牌合成到图标右下角，
   结果缓存在 `%LOCALAPPDATA%\QuickTools\icon-cache`。Windows 11 新菜单不会替第三方
   子命令绘制 `ECF_HASLUASHIELD` 盾牌，因此直接画进图标本身。
+- 普通命令的图标在首次成功解析后也会缓存到同一目录；之后源图标文件被移动或删除，
+  菜单仍使用缓存。修改 `icon` 配置后会生成新的缓存。首次使用时就找不到源文件时回退到
+  QuickTools 图标。旧缓存每天最多清理一次，清理只在枚举子菜单时检查，不会在每次
+  `GetIcon` 中执行。
 - 安装脚本会写入 Windows 11 26H2 的逐扩展主菜单偏好
   （`HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\ContextMenu\Preferences\extensions\<包族名>\Enabled=1`）；
   仅在值不存在时写入，之后用户在“设置 → 个性化 → 上下文菜单”里的选择优先。
