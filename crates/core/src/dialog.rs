@@ -6,7 +6,10 @@
 //! dark/light visual style instead of the classic message-box look.
 
 use std::ffi::c_void;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use windows::core::{BOOL, PCWSTR};
 use windows::Win32::Foundation::{
@@ -20,10 +23,10 @@ use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateBitmap, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
     FillRect, GetDC, GetMonitorInfoW, GetTextExtentPoint32W, MonitorFromWindow, ReleaseDC,
     SelectObject, SetBkColor, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
-    DEFAULT_CHARSET, DEFAULT_PITCH, DT_CALCRECT, DT_CENTER, DT_EDITCONTROL, DT_NOPREFIX,
-    DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC,
-    HFONT, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
-    TRANSPARENT,
+    DEFAULT_CHARSET, DEFAULT_PITCH, DRAW_TEXT_FORMAT, DT_CALCRECT, DT_CENTER, DT_EDITCONTROL,
+    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
+    FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC, HFONT, HGDIOBJ, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
 };
 use windows::Win32::Graphics::GdiPlus::{
     FillModeAlternate, GdipAddPathArc, GdipAddPathLine, GdipClosePathFigure, GdipCreateFromHDC,
@@ -34,6 +37,7 @@ use windows::Win32::Graphics::GdiPlus::{
 };
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::System::SystemServices::{SS_LEFT, SS_NOPREFIX};
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Controls::{
     SetWindowTheme, ShowScrollBar, DRAWITEMSTRUCT, EM_SETLIMITTEXT, EM_SETMARGINS, EM_SETSEL,
     ODS_SELECTED, WM_MOUSELEAVE,
@@ -44,24 +48,30 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateIconIndirect, DialogBoxIndirectParamW, EndDialog, GetClientRect, GetDlgCtrlID,
-    GetDlgItem, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, SendDlgItemMessageW, SendMessageW, SetDlgItemTextW, SetWindowLongPtrW,
-    SetWindowPos, BS_OWNERDRAW, DLGTEMPLATE, DM_SETDEFID, DS_SETFONT, DS_SETFOREGROUND,
+    CreateDialogIndirectParamW, CreateIconIndirect, DestroyWindow, DialogBoxIndirectParamW,
+    DispatchMessageW, EndDialog, GetClientRect, GetDlgCtrlID, GetDlgItem, GetForegroundWindow,
+    GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    IsDialogMessageW, KillTimer, PostQuitMessage, PostThreadMessageW, SendDlgItemMessageW,
+    SendMessageW, SetDlgItemTextW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TranslateMessage, BS_OWNERDRAW, DLGTEMPLATE, DM_SETDEFID, DS_SETFONT, DS_SETFOREGROUND,
     EC_LEFTMARGIN, EC_RIGHTMARGIN, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_LEFT, ES_MULTILINE,
     ES_PASSWORD, ES_READONLY, ES_WANTRETURN, GWLP_USERDATA, GWL_EXSTYLE, GWL_STYLE, HICON,
-    ICONINFO, ICON_BIG, ICON_SMALL, SB_VERT, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC,
-    WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_INITDIALOG, WM_KILLFOCUS,
-    WM_MOUSEMOVE, WM_PAINT, WM_SETFOCUS, WM_SETFONT, WM_SETICON, WS_CAPTION, WS_CHILD,
-    WS_CLIPCHILDREN, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    ICONINFO, ICON_BIG, ICON_SMALL, MSG, SB_VERT, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
+    WM_COMMAND, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM,
+    WM_ERASEBKGND, WM_INITDIALOG, WM_KILLFOCUS, WM_MOUSEMOVE, WM_PAINT, WM_SETFOCUS, WM_SETFONT,
+    WM_SETICON, WM_TIMER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOPMOST, WS_POPUP,
+    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 const ID_PRIMARY: i32 = 1;
 const ID_SECONDARY: i32 = 2;
+const ID_CANCEL: i32 = 2; // IDCANCEL: Esc also reaches it through the dialog manager
 const ID_INPUT: i32 = 1001;
 const ID_BODY: i32 = 1002;
 const ID_PROMPT: i32 = 1003;
+const PROGRESS_TIMER_ID: usize = 1;
+const WM_PROGRESS_CLOSE: u32 = WM_APP + 1;
 
 const INPUT_TEXT_CAPACITY: usize = 32 * 1024;
 const SUBCLASS_ID: usize = 1;
@@ -368,6 +378,7 @@ fn scale_f32(value: f32, dpi: u32) -> f32 {
 #[derive(Default)]
 struct Fonts {
     body: Option<HFONT>,
+    detail: Option<HFONT>,
     button: Option<HFONT>,
     icon: Option<HFONT>,
 }
@@ -377,6 +388,7 @@ impl Fonts {
         unsafe {
             Self {
                 body: create_font(14, FW_NORMAL.0 as i32, "Segoe UI Variable Text", dpi),
+                detail: create_font(13, FW_NORMAL.0 as i32, "Segoe UI Variable Text", dpi),
                 button: create_font(14, FW_SEMIBOLD.0 as i32, "Segoe UI Variable Text", dpi),
                 icon: create_font(24, FW_SEMIBOLD.0 as i32, "Segoe UI Variable Display", dpi),
             }
@@ -413,9 +425,14 @@ impl Fonts {
     }
 
     fn destroy(&mut self) {
-        for font in [self.body.take(), self.button.take(), self.icon.take()]
-            .into_iter()
-            .flatten()
+        for font in [
+            self.body.take(),
+            self.detail.take(),
+            self.button.take(),
+            self.icon.take(),
+        ]
+        .into_iter()
+        .flatten()
         {
             unsafe {
                 let _ = DeleteObject(HGDIOBJ(font.0));
@@ -447,6 +464,38 @@ unsafe fn create_font(size: i32, weight: i32, face: &str, dpi: u32) -> Option<HF
         None
     } else {
         Some(font)
+    }
+}
+
+fn apply_theme(hwnd: HWND, theme: &Theme) {
+    unsafe {
+        let dark = i32::from(theme.dark);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark as *const i32 as *const c_void,
+            std::mem::size_of::<i32>() as u32,
+        );
+        let corner = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner as *const _ as *const c_void,
+            std::mem::size_of_val(&corner) as u32,
+        );
+        for (attribute, color) in [
+            (DWMWA_CAPTION_COLOR, theme.bg),
+            (DWMWA_TEXT_COLOR, theme.text),
+            (DWMWA_BORDER_COLOR, theme.border),
+        ] {
+            let value = color.colorref().0;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                attribute,
+                &value as *const u32 as *const c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
     }
 }
 
@@ -522,35 +571,7 @@ impl DialogState {
     }
 
     fn apply_dwm(&self, hwnd: HWND) {
-        unsafe {
-            let dark = i32::from(self.theme.dark);
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_USE_IMMERSIVE_DARK_MODE,
-                &dark as *const i32 as *const c_void,
-                std::mem::size_of::<i32>() as u32,
-            );
-            let corner = DWMWCP_ROUND;
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_WINDOW_CORNER_PREFERENCE,
-                &corner as *const _ as *const c_void,
-                std::mem::size_of_val(&corner) as u32,
-            );
-            for (attribute, color) in [
-                (DWMWA_CAPTION_COLOR, self.theme.bg),
-                (DWMWA_TEXT_COLOR, self.theme.text),
-                (DWMWA_BORDER_COLOR, self.theme.border),
-            ] {
-                let value = color.colorref().0;
-                let _ = DwmSetWindowAttribute(
-                    hwnd,
-                    attribute,
-                    &value as *const u32 as *const c_void,
-                    std::mem::size_of::<u32>() as u32,
-                );
-            }
-        }
+        apply_theme(hwnd, &self.theme);
     }
 
     fn relayout(&mut self, hwnd: HWND, position: Option<RECT>) {
@@ -1693,6 +1714,772 @@ fn push_wstring(bytes: &mut Vec<u8>, text: &str) {
 fn align4(bytes: &mut Vec<u8>) {
     while !bytes.len().is_multiple_of(4) {
         bytes.push(0);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Progress / loading window
+// ---------------------------------------------------------------------------
+
+/// A modeless progress/loading window. The window runs on its own thread with
+/// its own message loop, so the animation keeps running even while the script
+/// thread is blocked in a native call. `fs.hash` feeds the bar through shared
+/// atomics; other operations can use the same window as a plain loading
+/// window without reporting anything.
+pub(crate) struct ProgressWindow {
+    shared: Arc<ProgressShared>,
+    thread: Option<JoinHandle<()>>,
+}
+
+struct ProgressShared {
+    label: Mutex<String>,
+    detail: Mutex<String>,
+    done: AtomicU64,
+    total: AtomicU64,
+    cancelled: AtomicBool,
+    closed: AtomicBool,
+    hwnd: AtomicIsize,
+    thread_id: AtomicU32,
+}
+
+impl ProgressShared {
+    fn new(label: &str) -> Self {
+        let label = if label.trim().is_empty() {
+            "请稍候…"
+        } else {
+            label
+        };
+        Self {
+            label: Mutex::new(label.to_string()),
+            detail: Mutex::new(String::new()),
+            done: AtomicU64::new(0),
+            total: AtomicU64::new(0),
+            cancelled: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            hwnd: AtomicIsize::new(0),
+            thread_id: AtomicU32::new(0),
+        }
+    }
+
+    fn lock_label(&self) -> std::sync::MutexGuard<'_, String> {
+        self.label.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn lock_detail(&self) -> std::sync::MutexGuard<'_, String> {
+        self.detail
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn progress(&self) -> (u64, u64) {
+        (
+            self.done.load(Ordering::Relaxed),
+            self.total.load(Ordering::Relaxed),
+        )
+    }
+}
+
+impl ProgressWindow {
+    pub(crate) fn open(title: &str, label: &str, cancelable: bool) -> Result<Self, String> {
+        let shared = Arc::new(ProgressShared::new(label));
+        let thread_shared = Arc::clone(&shared);
+        let title = title.to_string();
+        let (ready, ready_rx) = mpsc::channel::<Result<(), String>>();
+        let thread = thread::Builder::new()
+            .name("QuickToolsProgress".to_string())
+            .spawn(move || {
+                run_progress_thread(thread_shared, &title, cancelable, ready);
+            })
+            .map_err(|error| format!("创建进度窗口线程失败：{error}"))?;
+        match ready_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(Ok(())) => Ok(Self {
+                shared,
+                thread: Some(thread),
+            }),
+            Ok(Err(error)) => {
+                let _ = thread.join();
+                Err(error)
+            }
+            Err(_) => {
+                // The window thread did not report back in time; detach it.
+                // If it appears later, the closed flag makes it destroy itself.
+                shared.closed.store(true, Ordering::SeqCst);
+                let thread_id = shared.thread_id.load(Ordering::SeqCst);
+                if thread_id != 0 {
+                    unsafe {
+                        let _ =
+                            PostThreadMessageW(thread_id, WM_PROGRESS_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                }
+                drop(thread);
+                Err("创建进度窗口超时".to_string())
+            }
+        }
+    }
+
+    /// Updates the top line. Used both for per-file labels and to reuse an
+    /// already-open window.
+    pub(crate) fn set_label(&self, label: &str) {
+        if self.shared.closed.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut current = self.shared.lock_label();
+        current.clear();
+        current.push_str(label);
+    }
+
+    /// Starts measuring a file; `total` is 0 when the size is unknown and the
+    /// bar keeps its indeterminate animation.
+    pub(crate) fn begin_file(&self, name: &str, total: u64) {
+        if self.shared.closed.load(Ordering::Relaxed) {
+            return;
+        }
+        {
+            let mut detail = self.shared.lock_detail();
+            detail.clear();
+            detail.push_str(name);
+        }
+        self.shared.done.store(0, Ordering::Relaxed);
+        self.shared.total.store(total, Ordering::Relaxed);
+    }
+
+    /// Cheap enough to call for every 64 KiB chunk: the UI thread polls these
+    /// atomics on its timer.
+    pub(crate) fn report(&self, done: u64, total: u64) {
+        self.shared.done.store(done, Ordering::Relaxed);
+        self.shared.total.store(total, Ordering::Relaxed);
+    }
+
+    pub(crate) fn finish_file(&self) {
+        let total = self.shared.total.load(Ordering::Relaxed);
+        if total > 0 {
+            self.shared.done.store(total, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn cancelled(&self) -> bool {
+        self.shared.cancelled.load(Ordering::Relaxed)
+    }
+
+    fn close(&mut self) {
+        self.shared.closed.store(true, Ordering::SeqCst);
+        let thread_id = self.shared.thread_id.load(Ordering::SeqCst);
+        if thread_id != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(thread_id, WM_PROGRESS_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for ProgressWindow {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+fn run_progress_thread(
+    shared: Arc<ProgressShared>,
+    title: &str,
+    cancelable: bool,
+    ready: mpsc::Sender<Result<(), String>>,
+) {
+    unsafe {
+        shared
+            .thread_id
+            .store(GetCurrentThreadId(), Ordering::SeqCst);
+    }
+    let template = build_progress_template(title);
+    let context = Box::new(ProgressContext::new(Arc::clone(&shared), cancelable));
+    let raw = Box::into_raw(context);
+    let hwnd = match unsafe {
+        CreateDialogIndirectParamW(
+            None,
+            template.as_ptr() as *const DLGTEMPLATE,
+            None,
+            Some(progress_proc),
+            LPARAM(raw as isize),
+        )
+    } {
+        Ok(hwnd) => hwnd,
+        Err(error) => {
+            unsafe {
+                drop(Box::from_raw(raw));
+            }
+            let _ = ready.send(Err(format!("创建进度窗口失败：{error}")));
+            return;
+        }
+    };
+    shared.hwnd.store(hwnd.0 as isize, Ordering::SeqCst);
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
+    if !cancelable {
+        unsafe {
+            if let Ok(button) = GetDlgItem(Some(hwnd), ID_CANCEL) {
+                let _ = ShowWindow(button, SW_HIDE);
+            }
+        }
+    }
+    let _ = ready.send(Ok(()));
+
+    unsafe {
+        let mut message = MSG::default();
+        while GetMessageW(&mut message, None, 0, 0).as_bool() {
+            if message.message == WM_PROGRESS_CLOSE {
+                let handle = shared.hwnd.load(Ordering::SeqCst);
+                if handle != 0 {
+                    let _ = DestroyWindow(HWND(handle as *mut c_void));
+                }
+                continue;
+            }
+            if IsDialogMessageW(hwnd, &message).as_bool() {
+                continue;
+            }
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+}
+
+struct ProgressContext {
+    shared: Arc<ProgressShared>,
+    cancelable: bool,
+    theme: Theme,
+    dpi: u32,
+    fonts: Fonts,
+    bg_brush: Option<HBRUSH>,
+    hwnd: HWND,
+    label_rect: RECT,
+    detail_rect: RECT,
+    percent_rect: RECT,
+    bar_rect: RECT,
+    cancel_rect: RECT,
+    marquee_start: Instant,
+}
+
+impl ProgressContext {
+    fn new(shared: Arc<ProgressShared>, cancelable: bool) -> Self {
+        Self {
+            shared,
+            cancelable,
+            theme: theme_for_system(),
+            dpi: 96,
+            fonts: Fonts::default(),
+            bg_brush: None,
+            hwnd: HWND::default(),
+            label_rect: RECT::default(),
+            detail_rect: RECT::default(),
+            percent_rect: RECT::default(),
+            bar_rect: RECT::default(),
+            cancel_rect: RECT::default(),
+            marquee_start: Instant::now(),
+        }
+    }
+
+    fn relayout(&mut self, hwnd: HWND, position: Option<RECT>) {
+        let dpi = self.dpi.max(96);
+        let pad = scale(24, dpi);
+        let width = scale(420, dpi);
+        let bar_h = scale(10, dpi);
+        let button_h = scale(36, dpi);
+        let button_min = scale(88, dpi);
+
+        let hdc = unsafe { GetDC(Some(hwnd)) };
+        let usable = !hdc.0.is_null();
+        let old_font = if usable {
+            self.fonts
+                .body
+                .map(|font| unsafe { SelectObject(hdc, HGDIOBJ(font.0)) })
+        } else {
+            None
+        };
+        let mut line = SIZE::default();
+        if usable {
+            let sample: Vec<u16> = "国Ag".encode_utf16().collect();
+            unsafe {
+                let _ = GetTextExtentPoint32W(hdc, &sample, &mut line);
+            }
+        }
+        let line_h = if usable {
+            line.cy.max(scale(18, dpi))
+        } else {
+            scale(20, dpi)
+        };
+        let percent_w = if usable {
+            unsafe { measure_button(hdc, self.fonts.detail, "100%") }.max(scale(40, dpi))
+                + scale(10, dpi)
+        } else {
+            scale(50, dpi)
+        };
+        let button_w = if self.cancelable && usable {
+            button_min
+                .max(unsafe { measure_button(hdc, self.fonts.button, "取消") } + scale(40, dpi))
+        } else {
+            button_min
+        };
+        if let Some(old_font) = old_font {
+            unsafe {
+                let _ = SelectObject(hdc, old_font);
+            }
+        }
+        if usable {
+            unsafe {
+                let _ = ReleaseDC(Some(hwnd), hdc);
+            }
+        }
+
+        let label_top = pad;
+        let detail_top = label_top + line_h + scale(4, dpi);
+        let bar_top = detail_top + line_h + scale(14, dpi);
+        let button_top = bar_top + bar_h + scale(24, dpi);
+
+        self.label_rect = RECT {
+            left: pad,
+            top: label_top,
+            right: width - pad,
+            bottom: label_top + line_h,
+        };
+        self.percent_rect = RECT {
+            left: width - pad - percent_w,
+            top: detail_top,
+            right: width - pad,
+            bottom: detail_top + line_h,
+        };
+        self.detail_rect = RECT {
+            left: pad,
+            top: detail_top,
+            right: width - pad - percent_w - scale(10, dpi),
+            bottom: detail_top + line_h,
+        };
+        self.bar_rect = RECT {
+            left: pad,
+            top: bar_top,
+            right: width - pad,
+            bottom: bar_top + bar_h,
+        };
+        let client_h = if self.cancelable {
+            self.cancel_rect = RECT {
+                left: width - pad - button_w,
+                top: button_top,
+                right: width - pad,
+                bottom: button_top + button_h,
+            };
+            button_top + button_h + pad
+        } else {
+            self.cancel_rect = RECT::default();
+            bar_top + bar_h + pad + scale(8, dpi)
+        };
+
+        unsafe {
+            let style = WINDOW_STYLE(GetWindowLongPtrW(hwnd, GWL_STYLE) as u32);
+            let ex_style = WINDOW_EX_STYLE(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32);
+            let mut frame = RECT {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: client_h,
+            };
+            if AdjustWindowRectExForDpi(&mut frame, style, false, ex_style, dpi).is_err() {
+                frame.right = width;
+                frame.bottom = client_h;
+            }
+            let outer_w = frame.right - frame.left;
+            let outer_h = frame.bottom - frame.top;
+            if let Some(position) = position {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    position.left,
+                    position.top,
+                    outer_w,
+                    outer_h,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            } else {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    outer_w,
+                    outer_h,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                center_window(hwnd);
+            }
+            if self.cancelable {
+                position_control(hwnd, ID_CANCEL, &self.cancel_rect);
+            }
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, true);
+        }
+    }
+}
+
+unsafe extern "system" fn progress_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> isize {
+    match message {
+        WM_INITDIALOG => {
+            let pointer = lparam.0 as *mut ProgressContext;
+            if pointer.is_null() {
+                return 0;
+            }
+            unsafe {
+                let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, lparam.0);
+            }
+            let context = unsafe { &mut *pointer };
+            context.hwnd = hwnd;
+            context.dpi = unsafe {
+                let dpi = GetDpiForWindow(hwnd);
+                if dpi == 0 {
+                    let fallback = GetDpiForSystem();
+                    if fallback == 0 {
+                        96
+                    } else {
+                        fallback
+                    }
+                } else {
+                    dpi
+                }
+            };
+            context.bg_brush = unsafe {
+                let brush = CreateSolidBrush(context.theme.bg.colorref());
+                (!brush.0.is_null()).then_some(brush)
+            };
+            context.fonts = Fonts::create(context.dpi);
+            context.fonts.apply(hwnd);
+            context.relayout(hwnd, None);
+            apply_theme(hwnd, &context.theme);
+            unsafe {
+                SetTimer(Some(hwnd), PROGRESS_TIMER_ID, 30, None);
+            }
+            1
+        }
+        WM_TIMER => {
+            let pointer =
+                unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const ProgressContext;
+            if pointer.is_null() {
+                return 0;
+            }
+            let context = unsafe { &*pointer };
+            if context.shared.closed.load(Ordering::Relaxed) {
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+                return 0;
+            }
+            unsafe {
+                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+            }
+            1
+        }
+        WM_PAINT => {
+            let pointer =
+                unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const ProgressContext;
+            if pointer.is_null() {
+                return 0;
+            }
+            let context = unsafe { &*pointer };
+            unsafe {
+                let mut ps = PAINTSTRUCT::default();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                paint_progress(context, hdc);
+                let _ = EndPaint(hwnd, &ps);
+            }
+            0
+        }
+        WM_ERASEBKGND => 1,
+        WM_DRAWITEM => {
+            let pointer =
+                unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const ProgressContext;
+            if pointer.is_null() {
+                return 0;
+            }
+            let context = unsafe { &*pointer };
+            let item = unsafe { &*(lparam.0 as *const DRAWITEMSTRUCT) };
+            if context.cancelable && item.CtlID == ID_CANCEL as u32 {
+                unsafe {
+                    draw_progress_cancel(context, item);
+                }
+            }
+            1
+        }
+        WM_COMMAND => {
+            let id = (wparam.0 & 0xFFFF) as i32;
+            if id == ID_CANCEL {
+                let pointer =
+                    unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const ProgressContext;
+                if !pointer.is_null() {
+                    unsafe { &*pointer }
+                        .shared
+                        .cancelled
+                        .store(true, Ordering::SeqCst);
+                }
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+                return 1;
+            }
+            0
+        }
+        WM_CLOSE => {
+            let pointer =
+                unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const ProgressContext;
+            if !pointer.is_null() {
+                unsafe { &*pointer }
+                    .shared
+                    .cancelled
+                    .store(true, Ordering::SeqCst);
+            }
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            1
+        }
+        WM_DPICHANGED => {
+            let pointer = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut ProgressContext;
+            if pointer.is_null() {
+                return 0;
+            }
+            let dpi = (wparam.0 & 0xFFFF) as u32;
+            if dpi == 0 {
+                return 0;
+            }
+            let context = unsafe { &mut *pointer };
+            let suggested = unsafe { &*(lparam.0 as *const RECT) };
+            let mut old_fonts = std::mem::replace(&mut context.fonts, Fonts::create(dpi));
+            context.dpi = dpi;
+            context.fonts.apply(hwnd);
+            old_fonts.destroy();
+            context.relayout(hwnd, Some(*suggested));
+            1
+        }
+        WM_DESTROY => {
+            let pointer = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut ProgressContext;
+            if pointer.is_null() {
+                return 0;
+            }
+            unsafe {
+                let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                let _ = KillTimer(Some(hwnd), PROGRESS_TIMER_ID);
+            }
+            let context = unsafe { &mut *pointer };
+            context.shared.closed.store(true, Ordering::SeqCst);
+            context.shared.hwnd.store(0, Ordering::SeqCst);
+            context.fonts.destroy();
+            if let Some(brush) = context.bg_brush.take() {
+                unsafe {
+                    let _ = DeleteObject(HGDIOBJ(brush.0));
+                }
+            }
+            unsafe {
+                drop(Box::from_raw(pointer));
+            }
+            unsafe {
+                PostQuitMessage(0);
+            }
+            0
+        }
+        _ => 0,
+    }
+}
+
+fn build_progress_template(title: &str) -> Vec<u32> {
+    let style = (WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN).0
+        | (DS_SETFONT | DS_SETFOREGROUND) as u32;
+    let mut bytes = Vec::with_capacity(256);
+    push_u32(&mut bytes, style);
+    push_u32(&mut bytes, WS_EX_TOPMOST.0);
+    push_u16(&mut bytes, 1); // cancel button; hidden when not cancelable
+    push_i16(&mut bytes, 0);
+    push_i16(&mut bytes, 0);
+    push_i16(&mut bytes, 300);
+    push_i16(&mut bytes, 120);
+    push_u16(&mut bytes, 0);
+    push_u16(&mut bytes, 0);
+    let title = if title.trim().is_empty() {
+        "QuickTools"
+    } else {
+        title
+    };
+    push_wstring(&mut bytes, title);
+    push_u16(&mut bytes, 9);
+    push_wstring(&mut bytes, "Segoe UI");
+    align4(&mut bytes);
+
+    let button_style = (WS_CHILD | WS_VISIBLE | WS_TABSTOP).0 | BS_OWNERDRAW as u32;
+    write_item(
+        &mut bytes,
+        button_style,
+        0,
+        7,
+        7,
+        10,
+        10,
+        ID_CANCEL as u16,
+        DLG_CLASS_BUTTON,
+        "取消",
+    );
+
+    let mut template = vec![0u32; bytes.len().div_ceil(4)];
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            bytes.as_ptr(),
+            template.as_mut_ptr().cast::<u8>(),
+            bytes.len(),
+        );
+    }
+    template
+}
+
+unsafe fn draw_text_line(hdc: HDC, text: &str, rect: &RECT, format: DRAW_TEXT_FORMAT) {
+    if text.is_empty() {
+        return;
+    }
+    let mut buffer: Vec<u16> = text.encode_utf16().collect();
+    let mut target = *rect;
+    let _ = DrawTextW(hdc, &mut buffer, &mut target, format);
+}
+
+unsafe fn paint_progress(context: &ProgressContext, hdc: HDC) {
+    let mut client = RECT::default();
+    let _ = GetClientRect(context.hwnd, &mut client);
+    if let Some(brush) = context.bg_brush {
+        let _ = FillRect(hdc, &client, brush);
+    }
+    let _ = SetBkMode(hdc, TRANSPARENT);
+    let theme = &context.theme;
+    let label = context.shared.lock_label().clone();
+    let detail = context.shared.lock_detail().clone();
+    let (done, total) = context.shared.progress();
+
+    if let Some(font) = context.fonts.body {
+        let old = SelectObject(hdc, HGDIOBJ(font.0));
+        let _ = SetTextColor(hdc, theme.text.colorref());
+        draw_text_line(
+            hdc,
+            &label,
+            &context.label_rect,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+        SelectObject(hdc, old);
+    }
+
+    if let Some(font) = context.fonts.detail {
+        let old = SelectObject(hdc, HGDIOBJ(font.0));
+        let _ = SetTextColor(hdc, theme.text.mix(theme.bg, 0.62).colorref());
+        draw_text_line(
+            hdc,
+            &detail,
+            &context.detail_rect,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+        if total > 0 {
+            let ratio = (done.min(total) as f64 / total as f64).clamp(0.0, 1.0);
+            let percent = format!("{:.0}%", ratio * 100.0);
+            draw_text_line(
+                hdc,
+                &percent,
+                &context.percent_rect,
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+        }
+        SelectObject(hdc, old);
+    }
+
+    let radius = (context.bar_rect.bottom - context.bar_rect.top) as f32 / 2.0;
+    fill_rounded_rect(hdc, &context.bar_rect, radius, theme.field, None);
+    let width = context.bar_rect.right - context.bar_rect.left;
+    if total > 0 {
+        let ratio = (done.min(total) as f64 / total as f64).clamp(0.0, 1.0);
+        let fill_w = (width as f64 * ratio).round() as i32;
+        if fill_w > 0 {
+            let mut fill = context.bar_rect;
+            fill.right = fill.left + fill_w.min(width);
+            let fill_radius = ((fill.right - fill.left) as f32 / 2.0).min(radius);
+            fill_rounded_rect(hdc, &fill, fill_radius, theme.accent, None);
+        }
+    } else {
+        let segment = (width as f32 * 0.28).max(scale(24, context.dpi) as f32) as i32;
+        let phase = (context.marquee_start.elapsed().as_millis() % 1500) as f32 / 1500.0;
+        let travel = (width + segment) as f32;
+        let left = context.bar_rect.left - segment + (travel * phase) as i32;
+        let mut fill = context.bar_rect;
+        fill.left = left.max(context.bar_rect.left);
+        fill.right = (left + segment).min(context.bar_rect.right);
+        if fill.right > fill.left {
+            fill_rounded_rect(
+                hdc,
+                &fill,
+                radius,
+                theme.accent.mix(theme.field, 0.72),
+                None,
+            );
+        }
+    }
+    stroke_rounded_rect(
+        hdc,
+        &context.bar_rect,
+        radius,
+        theme.border,
+        scale_f32(1.0, context.dpi),
+    );
+}
+
+unsafe fn draw_progress_cancel(context: &ProgressContext, item: &DRAWITEMSTRUCT) {
+    let theme = &context.theme;
+    let dpi = context.dpi;
+    if let Some(brush) = context.bg_brush {
+        let _ = FillRect(item.hDC, &item.rcItem, brush);
+    }
+    let mut rect = item.rcItem;
+    rect.left += 1;
+    rect.top += 1;
+    rect.right -= 1;
+    rect.bottom -= 1;
+    if rect.right <= rect.left || rect.bottom <= rect.top {
+        return;
+    }
+    let pressed = item.itemState.0 & ODS_SELECTED.0 != 0;
+    let focused = GetFocus() == item.hwndItem;
+    let fill = if pressed {
+        theme.button_pressed
+    } else {
+        theme.button
+    };
+    let border = if focused { theme.accent } else { theme.border };
+    let border_width = if focused {
+        scale_f32(2.0, dpi)
+    } else {
+        scale_f32(1.0, dpi)
+    };
+    fill_rounded_rect(
+        item.hDC,
+        &rect,
+        scale(8, dpi) as f32,
+        fill,
+        Some((border, border_width)),
+    );
+    if let Some(font) = context.fonts.button {
+        let old = SelectObject(item.hDC, HGDIOBJ(font.0));
+        let _ = SetBkMode(item.hDC, TRANSPARENT);
+        let _ = SetTextColor(item.hDC, theme.text.colorref());
+        let mut text: Vec<u16> = "取消".encode_utf16().collect();
+        let mut text_rect = item.rcItem;
+        let _ = DrawTextW(
+            item.hDC,
+            &mut text,
+            &mut text_rect,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        SelectObject(item.hDC, old);
     }
 }
 

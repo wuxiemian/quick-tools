@@ -13,11 +13,12 @@ use crate::config::{ErrorUi, Invocation, ScriptMode, ScriptSpec};
 use crate::host::Host;
 use crate::launch::quote_arg;
 use crate::{log, platform, ExecutionContext};
+use md5::Md5;
 use rhai::module_resolvers::FileModuleResolver;
 use rhai::serde::{from_dynamic, to_dynamic};
 use rhai::{Array, Blob, Dynamic, Engine, EvalAltResult, Map, Position, Scope};
 use sha2::{Digest, Sha256, Sha512};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::os::windows::ffi::OsStrExt;
@@ -81,6 +82,7 @@ struct Runtime {
     params: Dynamic,
     command_id: String,
     command_title: String,
+    progress: RefCell<Option<crate::dialog::ProgressWindow>>,
 }
 
 impl Runtime {
@@ -103,6 +105,27 @@ impl Runtime {
             Some(clock) => clock.run_paused(action),
             None => action(),
         }
+    }
+
+    fn start_progress(&self, label: &str, title: &str, cancelable: bool) -> Result<(), String> {
+        if let Some(window) = self.progress.borrow().as_ref() {
+            window.set_label(label);
+            return Ok(());
+        }
+        let window = crate::dialog::ProgressWindow::open(title, label, cancelable)?;
+        *self.progress.borrow_mut() = Some(window);
+        Ok(())
+    }
+
+    fn stop_progress(&self) {
+        let window = self.progress.borrow_mut().take();
+        drop(window);
+    }
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        let _ = self.progress.get_mut().take();
     }
 }
 
@@ -656,6 +679,51 @@ fn resolve_conflict(from: &Path, to: &Path, policy: ConflictPolicy) -> Result<Pa
     }
 }
 
+fn hash_file<D: Digest>(
+    path: &Path,
+    mut hasher: D,
+    progress: Option<&crate::dialog::ProgressWindow>,
+) -> Result<String, String> {
+    let mut file = std::fs::File::open(path)
+        .map_err(|error| format!("读取文件失败 {}：{error}", path.display()))?;
+    let total = file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+    if let Some(progress) = progress {
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        progress.begin_file(&name, total);
+    }
+    let mut buffer = [0u8; 64 * 1024];
+    let mut done = 0u64;
+    loop {
+        if progress.is_some_and(|progress| progress.cancelled()) {
+            return Err("已取消".to_string());
+        }
+        let read = file
+            .read(&mut buffer)
+            .map_err(|error| format!("读取文件失败 {}：{error}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        done += read as u64;
+        if let Some(progress) = progress {
+            progress.report(done, total);
+        }
+    }
+    if let Some(progress) = progress {
+        progress.finish_file();
+    }
+    let digest = hasher.finalize();
+    let mut text = String::with_capacity(digest.len() * 2);
+    use std::fmt::Write as _;
+    for byte in digest.iter() {
+        let _ = write!(text, "{byte:02x}");
+    }
+    Ok(text)
+}
+
 impl FsApi {
     fn require_base(&self) -> Result<PathBuf, String> {
         self.rt
@@ -827,42 +895,18 @@ impl FsApi {
     }
 
     fn hash(&self, path: &Path, algorithm: &str) -> Result<String, String> {
-        use std::io::Read;
         let path = self.rt.resolve(path);
-        let mut file = std::fs::File::open(&path)
-            .map_err(|error| format!("读取文件失败 {}：{error}", path.display()))?;
         let algorithm = algorithm.trim().to_ascii_lowercase();
-        let mut buffer = [0u8; 64 * 1024];
-        let digest: String = match algorithm.as_str() {
-            "" | "sha256" | "sha-256" => {
-                let mut hasher = Sha256::new();
-                loop {
-                    let read = file
-                        .read(&mut buffer)
-                        .map_err(|error| format!("读取文件失败 {}：{error}", path.display()))?;
-                    if read == 0 {
-                        break;
-                    }
-                    hasher.update(&buffer[..read]);
-                }
-                format!("{:x}", hasher.finalize())
-            }
-            "sha512" | "sha-512" => {
-                let mut hasher = Sha512::new();
-                loop {
-                    let read = file
-                        .read(&mut buffer)
-                        .map_err(|error| format!("读取文件失败 {}：{error}", path.display()))?;
-                    if read == 0 {
-                        break;
-                    }
-                    hasher.update(&buffer[..read]);
-                }
-                format!("{:x}", hasher.finalize())
-            }
-            other => return Err(format!("不支持的哈希算法：{other}（可用：sha256、sha512）")),
-        };
-        Ok(digest)
+        let progress = self.rt.progress.borrow();
+        let progress = progress.as_ref();
+        match algorithm.as_str() {
+            "" | "sha256" | "sha-256" => hash_file(&path, Sha256::new(), progress),
+            "sha512" | "sha-512" => hash_file(&path, Sha512::new(), progress),
+            "md5" | "md-5" => hash_file(&path, Md5::new(), progress),
+            other => Err(format!(
+                "不支持的哈希算法：{other}（可用：sha256、sha512、md5）"
+            )),
+        }
     }
 
     fn append_text(&self, path: &Path, text: &str) -> Result<PathValue, String> {
@@ -2493,6 +2537,31 @@ impl UiApi {
         Ok(())
     }
 
+    fn start_progress(
+        &self,
+        text: &str,
+        options: Option<Map>,
+        cancelable: bool,
+    ) -> Result<(), String> {
+        let mut title = "QuickTools".to_string();
+        if let Some(map) = options {
+            if let Some(value) = map.get("title") {
+                title = stringify(value).ok_or_else(|| "选项 title 必须是字符串".to_string())?;
+            }
+        }
+        self.rt.log(&format!("进度窗口：{text}"));
+        if self.rt.dry_run {
+            return Ok(());
+        }
+        self.rt.start_progress(text, &title, cancelable)
+    }
+
+    fn finish_progress(&self) {
+        if !self.rt.dry_run {
+            self.rt.stop_progress();
+        }
+    }
+
     fn path(&self, value: &Dynamic) -> Result<PathBuf, String> {
         let path = path_arg(value)?;
         Ok(self.rt.resolve(&path))
@@ -2785,6 +2854,38 @@ fn register_ui(engine: &mut Engine) {
         api.rt.paused(|| platform::confirm_box(text, "QuickTools"))
     });
     engine.register_fn(
+        "progress",
+        |api: &mut UiApi, text: &str| -> Result<(), Box<EvalAltResult>> {
+            api.start_progress(text, None, true).map_err(eval_error)
+        },
+    );
+    engine.register_fn(
+        "progress",
+        |api: &mut UiApi, text: &str, options: Map| -> Result<(), Box<EvalAltResult>> {
+            api.start_progress(text, Some(options), true)
+                .map_err(eval_error)
+        },
+    );
+    engine.register_fn("progressDone", |api: &mut UiApi| {
+        api.finish_progress();
+    });
+    engine.register_fn(
+        "loading",
+        |api: &mut UiApi, text: &str| -> Result<(), Box<EvalAltResult>> {
+            api.start_progress(text, None, false).map_err(eval_error)
+        },
+    );
+    engine.register_fn(
+        "loading",
+        |api: &mut UiApi, text: &str, options: Map| -> Result<(), Box<EvalAltResult>> {
+            api.start_progress(text, Some(options), false)
+                .map_err(eval_error)
+        },
+    );
+    engine.register_fn("loadingDone", |api: &mut UiApi| {
+        api.finish_progress();
+    });
+    engine.register_fn(
         "input",
         |api: &mut UiApi, prompt: &str| -> Result<String, Box<EvalAltResult>> {
             let options = InputOptions::parse(None).map_err(eval_error)?;
@@ -3055,6 +3156,7 @@ pub fn run(
         params,
         command_id: spec.command_id.clone(),
         command_title: spec.command_title.clone(),
+        progress: RefCell::new(None),
     });
 
     log::info(&format!(
@@ -3098,6 +3200,8 @@ pub fn run(
         Err(error) => {
             let error = format_script_error(&error);
             log::error(&format!("脚本 {} 执行失败：{error}", spec.origin));
+            // Do not leave the progress window behind the error dialog.
+            runtime.stop_progress();
             if spec.error_ui == ErrorUi::Dialog && !context.dry_run {
                 platform::message_box(
                     &format!("{}\n\n{error}", spec.origin),
@@ -3209,6 +3313,37 @@ mod tests {
         clock.resume();
         std::thread::sleep(Duration::from_millis(80));
         assert!(clock.expired(), "running time must count");
+    }
+
+    #[test]
+    fn progress_and_loading_windows_are_skipped_in_dry_run() {
+        let base = test_base("progress");
+        let host = Rc::new(MockHost {
+            renames: RefCell::new(Vec::new()),
+            copied: RefCell::new(Vec::new()),
+        });
+        let invocation = Invocation {
+            scope: Scope::Background,
+            base_dir: Some(base.clone()),
+            selected: vec![base.clone()],
+        };
+        let source = concat!(
+            "ui.progress(\"测试\"); ui.progressDone(); ",
+            "ui.loading(\"测试\"); ui.loadingDone();"
+        );
+        for mode in [ScriptMode::Inline, ScriptMode::Background] {
+            let dry = run(
+                &spec(source, mode, 3_000),
+                &invocation,
+                &ExecutionContext::new(true, host.clone()),
+            );
+            assert!(
+                dry.is_ok(),
+                "dry-run must not open a real progress window (mode={})",
+                mode.as_str()
+            );
+        }
+        std::fs::remove_dir_all(&base).expect("cleanup");
     }
 
     #[test]
@@ -3621,8 +3756,14 @@ mod tests {
             if fs.hash("abc.txt", "SHA-256") != sha256 { throw "sha256 alias"; }
             let sha512 = fs.hash("abc.txt", "sha512");
             if sha512.len != 128 { throw "sha512 length: " + sha512.len; }
+            let md5 = fs.hash("abc.txt", "md5");
+            if md5 != "900150983cd24fb0d6963f7d28e17f72" {
+                throw "md5: " + md5;
+            }
+            if fs.hash("abc.txt", "MD5") != md5 { throw "md5 alias"; }
+            if fs.hash("abc.txt", "md-5") != md5 { throw "md5 hyphen alias"; }
             let failed = false;
-            try { fs.hash("abc.txt", "md5"); } catch (err) { failed = true; }
+            try { fs.hash("abc.txt", "sha1"); } catch (err) { failed = true; }
             if !failed { throw "unsupported algorithm must fail"; }
         "#;
         run_script(source, ScriptMode::Background, &base, host).expect("script succeeds");
