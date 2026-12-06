@@ -337,7 +337,6 @@ fn main() {
                         "scopes": command.scopes.iter().map(|scope| scope_name(*scope)).collect::<Vec<_>>(),
                         "extensions": command.extensions,
                         "order": command.order,
-                        "group": command.group,
                         "requirements": {
                             "programs": command.requirements.programs,
                             "environment": command.requirements.environment,
@@ -391,20 +390,14 @@ fn main() {
                 } else {
                     format!(" extensions={}", command.extensions.join(","))
                 };
-                let group = command
-                    .group
-                    .as_ref()
-                    .map(|group| format!(" group={group}"))
-                    .unwrap_or_default();
                 println!(
-                    "  {:<16} {:<24} order={:<4} icon={:<20} scopes={:?}{}{}\n      {}",
+                    "  {:<16} {:<24} order={:<4} icon={:<20} scopes={:?}{}\n      {}",
                     command.id,
                     command.title,
                     command.order,
                     command.icon,
                     command.scopes,
                     extensions,
-                    group,
                     action
                 );
             }

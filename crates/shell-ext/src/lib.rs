@@ -606,57 +606,21 @@ fn begin_rename(context: &CommandContext, path: &Path) -> std::result::Result<bo
     Ok(false)
 }
 
-enum MenuEntry {
-    Leaf(Arc<CommandSpec>),
-    Group {
-        title: String,
-        specs: Vec<Arc<CommandSpec>>,
-    },
-}
-
 fn build_menu_commands(
     context: &Rc<CommandContext>,
     specs: Vec<Arc<CommandSpec>>,
 ) -> Vec<IExplorerCommand> {
-    let mut entries: Vec<MenuEntry> = Vec::new();
-    for spec in specs {
-        match spec.group.clone() {
-            Some(title) => {
-                let existing = entries.iter_mut().find_map(|entry| match entry {
-                    MenuEntry::Group {
-                        title: group_title,
-                        specs,
-                    } if *group_title == title => Some(specs),
-                    _ => None,
-                });
-                match existing {
-                    Some(members) => members.push(spec),
-                    None => entries.push(MenuEntry::Group {
-                        title,
-                        specs: vec![spec],
-                    }),
-                }
-            }
-            None => entries.push(MenuEntry::Leaf(spec)),
-        }
-    }
-
-    entries
+    // Windows 11 的现代右键菜单只支持「根命令 + 一层子命令」：子命令再实现
+    // EnumSubCommands 也不会被渲染。因此这里保持一层平铺命令，不提供分组或
+    // 嵌套子菜单。
+    specs
         .into_iter()
-        .map(|entry| -> IExplorerCommand {
-            match entry {
-                MenuEntry::Leaf(spec) => SubCommand {
-                    context: context.clone(),
-                    spec,
-                }
-                .into(),
-                MenuEntry::Group { title, specs } => GroupCommand {
-                    context: context.clone(),
-                    title,
-                    specs,
-                }
-                .into(),
+        .map(|spec| {
+            SubCommand {
+                context: context.clone(),
+                spec,
             }
+            .into()
         })
         .collect()
 }
@@ -847,81 +811,6 @@ impl IExplorerCommand_Impl for SubCommand_Impl {
     }
 }
 
-#[implement(IExplorerCommand, Agile = false)]
-struct GroupCommand {
-    context: Rc<CommandContext>,
-    title: String,
-    specs: Vec<Arc<CommandSpec>>,
-}
-
-impl IExplorerCommand_Impl for GroupCommand_Impl {
-    fn GetTitle(&self, items: Ref<IShellItemArray>) -> Result<PWSTR> {
-        let title = match items.as_ref() {
-            Some(items) => {
-                let invocation = self.context.resolve_invocation(Some(items));
-                quicktools_core::template::render(&self.title, &invocation)
-            }
-            None => self.title.clone(),
-        };
-        co_task_string(&title)
-    }
-
-    fn GetIcon(&self, _items: Ref<IShellItemArray>) -> Result<PWSTR> {
-        let icon = self
-            .specs
-            .first()
-            .map(|spec| icons::cached_icon(&spec.icon))
-            .unwrap_or_default();
-        co_task_string(&icon)
-    }
-
-    fn GetToolTip(&self, _items: Ref<IShellItemArray>) -> Result<PWSTR> {
-        co_task_string("")
-    }
-
-    fn GetCanonicalName(&self) -> Result<GUID> {
-        Ok(command_canonical_name(&format!("group:{}", self.title)))
-    }
-
-    fn GetState(&self, items: Ref<IShellItemArray>, _slow: BOOL) -> Result<u32> {
-        let invocation = self.context.resolve_invocation(items.as_ref());
-        if self.specs.iter().any(|spec| spec.matches(&invocation)) {
-            Ok(ECS_ENABLED.0 as u32)
-        } else {
-            Ok(ECS_HIDDEN.0 as u32)
-        }
-    }
-
-    fn Invoke(&self, _items: Ref<IShellItemArray>, _bind: Ref<IBindCtx>) -> Result<()> {
-        Ok(())
-    }
-
-    fn GetFlags(&self) -> Result<u32> {
-        Ok(ECF_HASSUBCOMMANDS.0 as u32)
-    }
-
-    fn EnumSubCommands(&self) -> Result<IEnumExplorerCommand> {
-        let commands: Vec<IExplorerCommand> = self
-            .specs
-            .iter()
-            .cloned()
-            .map(|spec| -> IExplorerCommand {
-                SubCommand {
-                    context: self.context.clone(),
-                    spec,
-                }
-                .into()
-            })
-            .collect();
-        let enumerator: IEnumExplorerCommand = CommandEnumerator {
-            commands,
-            index: Mutex::new(0),
-        }
-        .into();
-        Ok(enumerator)
-    }
-}
-
 #[implement(IEnumExplorerCommand, Agile = false)]
 struct CommandEnumerator {
     commands: Vec<IExplorerCommand>,
@@ -1052,13 +941,17 @@ fn test_config_dir() -> PathBuf {
         let dir = std::env::temp_dir().join(format!("QuickToolsShellTest-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create test config dir");
-        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("packaging")
-            .join("default-commands.json");
-        std::fs::copy(source, dir.join("commands.json"))
-            .expect("copy default config into the test directory");
+        let config = r#"{
+  "configVersion": 2,
+  "menuTitle": "快捷工具",
+  "commands": [
+    { "id": "first", "title": "First", "scopes": ["background"], "order": 0, "action": { "type": "run", "executable": "cmd.exe" } },
+    { "id": "second", "title": "Second", "scopes": ["background"], "order": 10, "action": { "type": "run", "executable": "cmd.exe" } },
+    { "id": "third", "title": "Third", "scopes": ["background"], "order": 11, "action": { "type": "run", "executable": "cmd.exe" } },
+    { "id": "last", "title": "Last", "scopes": ["background"], "order": 20, "action": { "type": "run", "executable": "cmd.exe" } }
+  ]
+}"#;
+        std::fs::write(dir.join("commands.json"), config).expect("write test config");
         std::env::set_var("QUICKTOOLS_CONFIG_DIR", &dir);
         dir
     })
@@ -1118,8 +1011,10 @@ mod tests {
             assert_eq!(state, ECS_ENABLED.0 as u32);
 
             let config = quicktools_core::load_config_cached();
+            // Every command is exposed as one flat child; groups are not
+            // supported by the modern Explorer menu.
             let expected = config.commands.len();
-            assert!(expected > 0);
+            assert!(expected > 1);
 
             let enumerator = command.EnumSubCommands().expect("subcommands");
             let mut children = vec![None; expected];
@@ -1134,6 +1029,7 @@ mod tests {
                 selected: Vec::new(),
             };
             let mut titles = Vec::new();
+            let mut flags_by_child = Vec::new();
             let mut canonical = Vec::new();
             for child in children.into_iter().take(fetched as usize).flatten() {
                 let title = take_string(
@@ -1156,16 +1052,17 @@ mod tests {
                     .expect("child state");
                 assert_eq!(child_state, expected_state);
                 titles.push(title);
+                flags_by_child.push(child.GetFlags().expect("child flags"));
                 canonical.push(child.GetCanonicalName().expect("canonical name"));
             }
 
-            for command in &config.commands {
-                assert!(
-                    titles.contains(&command.title),
-                    "missing title in subcommands: {}",
-                    command.title
-                );
-            }
+            assert_eq!(titles, vec!["First", "Second", "Third", "Last"]);
+            assert!(
+                flags_by_child
+                    .iter()
+                    .all(|flags| flags & ECF_HASSUBCOMMANDS.0 as u32 == 0),
+                "child commands must not advertise nested subcommands"
+            );
             assert_eq!(canonical.len(), expected);
             canonical.sort_by_key(|guid| guid.to_u128());
             canonical.dedup();

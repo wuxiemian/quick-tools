@@ -157,9 +157,6 @@ pub struct CommandSpec {
     /// every file. For a multi-selection, every selected file must match.
     pub extensions: Vec<String>,
     pub order: i32,
-    /// Optional submenu title. Commands with the same group are nested under
-    /// one submenu, preserving `order` inside the group.
-    pub group: Option<String>,
     pub requirements: CommandRequirements,
     pub action: Action,
 }
@@ -277,8 +274,6 @@ struct ExternalCommand {
     extensions: Option<Value>,
     #[serde(default)]
     order: Option<i32>,
-    #[serde(default)]
-    group: Option<String>,
     #[serde(rename = "requiresProgram", default)]
     requires_program: Option<Value>,
     #[serde(rename = "requiresEnv", default)]
@@ -576,10 +571,6 @@ fn build_config(
             scopes,
             extensions,
             order: external.order.unwrap_or(100),
-            group: external
-                .group
-                .map(|value| value.trim().to_owned())
-                .filter(|value| !value.is_empty()),
             requirements,
             description: external.description.trim().to_owned(),
             action,
