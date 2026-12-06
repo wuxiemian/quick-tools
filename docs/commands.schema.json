@@ -141,10 +141,6 @@
           "type": "integer",
           "description": "升序排列，默认 100。"
         },
-        "group": {
-          "type": "string",
-          "description": "同一 group 的命令会放进同一个二级子菜单。"
-        },
         "requiresProgram": {
           "$ref": "#/definitions/stringList",
           "description": "只有当这些程序都能通过 PATH/App Paths 找到时才显示命令。"

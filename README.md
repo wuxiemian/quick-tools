@@ -14,8 +14,8 @@ QuickTools 是一个由配置驱动的 Windows 11 资源管理器右键菜单扩
 - **配置驱动，改完即生效**：每次打开菜单都会重新读取 `commands.json`（按修改时间和大小缓存），新增/删除/修改命令不需要重新打包或重启资源管理器。
 - **两种动作类型**：启动程序（`run`）和执行 Rhai 脚本（`script`）。可使用脚本实现复杂的功能。
 - **启动程序**：支持 PATH / App Paths 查找、绝对路径、参数占位符（`{path}`、`{file}`、`{fileName}`、`{stem}`、`{extension}`、`{count}`、`{files}` 等）；多选时 `{files}` 可作为独立参数传给程序；`elevated: true` 通过 UAC 提权并自动合成系统盾牌，`errorUi: "dialog"` 可在启动失败时弹窗。
-- **按位置、文件类型和运行条件显示**：`scopes` 支持 `directory`、`background`、`drive`、`file`、`multiple`；`extensions` 可按扩展名过滤（多选时要求每个文件都匹配）；`requiresProgram` / `requiresEnv` / `requiresPath` 可让命令只在满足条件时出现；`group` 可把相关命令收进二级子菜单。
-- **Rhai 脚本**：提供 `system`、`fs`、`proc`、`ui` 四组内置对象，可读写文本/二进制文件（支持 UTF-8、UTF-16、ANSI 编码）、计算 SHA-256/SHA-512、遍历目录和通配符查找、解析/生成 JSON、复制/移动/删除/回收（支持冲突策略）、访问系统已知文件夹、启动进程并向 stdin 写入输入、提权、调用其他软件注册的 Shell 动词、读写剪贴板、文件/文件夹选择器、系统通知、自绘对话框、在 Explorer 中选中项目；支持 inline / background 模式、超时、错误提示策略、脚本导入和命令参数。
+- **按位置、文件类型和运行条件显示**：`scopes` 支持 `directory`、`background`、`drive`、`file`、`multiple`；`extensions` 可按扩展名过滤（多选时要求每个文件都匹配）；`requiresProgram` / `requiresEnv` / `requiresPath` 可让命令只在满足条件时出现。受 Windows 11 现代菜单限制，不支持分组或嵌套子菜单（见下方“功能边界”）。
+- **Rhai 脚本**：提供 `system`、`fs`、`proc`、`ui` 四组内置对象，可读写文本/二进制文件（支持 UTF-8、UTF-16、ANSI 编码）、计算 SHA-256/SHA-512/MD5、遍历目录和通配符查找、解析/生成 JSON、复制/移动/删除/回收（支持冲突策略）、访问系统已知文件夹、启动进程并向 stdin 写入输入、提权、调用其他软件注册的 Shell 动词、读写剪贴板、文件/文件夹选择器、系统通知、自绘对话框、带取消按钮的进度窗口和独立线程加载窗口、在 Explorer 中选中项目；支持 inline / background 模式、超时、错误提示策略、脚本导入和命令参数。
 - **Explorer 深度集成**：`fs.newFolder` 创建目录后，`ui.beginRename` 可复用当前 Explorer 视图进入内联重命名；脚本还能选中、定位、刷新视图。
 - **可调试**：附带 `QuickToolsLauncher.exe`，支持 `--list [--json]`、`--check-config`、`--check-icons`、`--param`、`--open-config`、`--open-log` 和 `--dry-run`；运行日志写入 `%LOCALAPPDATA%\QuickTools\logs\shell.log`，并按大小自动轮转。
 - **安装即用**：installer ZIP 内置证书校验与一次 UAC 信任流程，更新时自动清理旧证书；Release 提供 `SHA256SUMS.txt` 校验下载文件。
@@ -73,7 +73,7 @@ QuickTools 是一个由配置驱动的 Windows 11 资源管理器右键菜单扩
 
 ### 功能边界
 
-- 菜单结构是「快捷工具」一级加命令列表；可以用 `group` 收进一层二级子菜单，不支持更深层级或自定义树形结构。
+- **不支持分组或嵌套子菜单**：Windows 11 现代右键菜单的结构是「根命令 + 一层子命令」，`IExplorerCommand::EnumSubCommands` 只对根命令生效；子命令再实现它也不会被渲染，把 QuickTools 放进「应用扩展」子菜单同样只有两层，现代菜单也不渲染自定义分隔线。QuickTools 曾尝试把相同 `group` 的命令折叠成一个可点击项，点击后由自己绘制仿 Win11 的弹出菜单；但自绘弹层无法获得系统菜单的键盘焦点、无障碍和输入处理，实际交互体验明显不如原生菜单，因此该功能已移除。现在配置中的 `group` 会被当作未知字段忽略并在日志中警告；需要组织相近命令时，请使用 `title` 前缀（如「Git：提交」）和 `order` 排序。
 - Windows 11 按 MSIX 包分组，无法把同一个包里的某一条命令单独提升为一级菜单项；需要独立一级项时必须拆成另一个 MSIX 包。
 - 配置和脚本只保存在本机当前用户目录，不提供云同步；多机使用请自行复制配置。
 - QuickTools 只负责菜单入口和命令执行，不替代文件管理器、启动器或热键工具。
@@ -128,20 +128,27 @@ quick-tools/
 - 根命令的 `EnumSubCommands` 每次打开菜单时读取配置，完全由 `commands.json` 生成；
   新增/修改命令 **不需要改清单、不需要重打包**。
 - 每条命令都有 `action`：`run` 启动程序，`script` 执行 Rhai 脚本。
-- inline 脚本在菜单线程同步执行，可以使用 `ui.beginRename`；background 脚本在后台线程执行，
-  适合 `proc.runSync` 等耗时任务，但不能进入内联重命名。
-- 脚本中的提示框、确认框和输入框使用自绘的 Windows 11 风格对话框，跟随系统浅色/深色主题，
-  支持 Enter/Esc 快捷键、Tab 切换和逐显示器 DPI 缩放。
+- inline 脚本在菜单线程同步执行，可以使用 `ui.beginRename`；background 脚本在独立的
+  `QuickToolsLauncher.exe` 进程中执行，不会随系统 COM 代理关闭而中断，适合 `proc.runSync`
+  等耗时任务，但不能进入内联重命名。
+- 脚本中的提示框、确认框、输入框和进度/加载窗口使用自绘的 Windows 11 风格界面，跟随系统浅色/深色主题，
+  支持 Enter/Esc 快捷键、Tab 切换和逐显示器 DPI 缩放；进度窗口运行在独立 UI 线程上，
+  计算文件哈希时会显示进度和取消按钮，加载窗口在任意耗时操作期间都能持续动画。
 - 示例“新建文件夹”由 inline 脚本组合 `fs.newFolder` 和 `ui.beginRename` 完成：
   创建目录后通过 `IObjectWithSite` 获取当前 Explorer 的
   `IShellView2`，调用 `SelectAndPositionItem(..., SVSI_EDIT ...)` 进入内联重命名；
   如果当前视图不能复用（例如右键点在文件夹图标上，新文件夹在选中文件夹内部），
   则回退到 `SHOpenFolderAndSelectItems(..., OFASI_EDIT)`。
-- 启动程序的命令在后台线程执行，避免阻塞右键菜单。
+- 启动程序的命令和 background 脚本交给独立的 `QuickToolsLauncher.exe` 进程执行：既不阻塞
+  右键菜单，也不会因为托管扩展的系统 COM 代理（约 5 秒后自动退出）而被中断，UAC 提权提示和
+  结果对话框可以一直保留到用户处理完。
 - 子命令的 `GetState` 根据作用域、`extensions` 和 `requiresProgram` / `requiresEnv` /
   `requiresPath` 过滤返回 `ECS_ENABLED` / `ECS_HIDDEN`，所以同一个子菜单可以安全地出现在多种右键位置；
-  根菜单只在至少有一条命令适用时出现。`group` 相同的命令由 `ECF_HASSUBCOMMANDS`
-  收进一层二级子菜单。
+  根菜单只在至少有一条命令适用时出现。Windows 11 现代菜单只支持一层子命令，Microsoft
+  也明确说明子命令不能再有子命令；把 QuickTools 放进「应用扩展」子菜单同样不会有第三层
+  可用菜单，现代菜单也不渲染 `ECF_SEPARATORBEFORE` / `ECF_SEPARATORAFTER`。因此本项目
+  不提供 `group` 分组或嵌套子菜单；曾尝试过的自绘弹出菜单方案因为无法达到原生菜单的
+  交互体验已被移除（原因见“功能边界”）。
 - 配置按修改时间和大小缓存；同一次菜单枚举中复用配置与选中项路径解析结果，避免重复 IO。
 - `run` 命令的参数和菜单标题支持 `{path}`（当前目录）、`{file}`（选中项完整路径）、
   `{fileName}`、`{stem}`、`{extension}`、`{count}`、`{files}` 等占位符。替换是单遍的，
@@ -250,17 +257,20 @@ Release 页面同时提供 `SHA256SUMS.txt`，可用于核对下载的 installer
 自签名证书只用于 MSIX 侧载，并不证明发布者身份。安全敏感用户应优先选择源码构建；
 正式、广泛分发时，微软建议使用受信任 CA 或 Microsoft Store 签名。
 
-首次安装、新增包或更新清单后，需要重启资源管理器（或重新登录）才能加载新的右键菜单：
+首次安装、新增包或更新清单后，需要重启资源管理器（或重新登录）才能加载新的右键菜单。
+安装脚本结束时会询问是否立即重启：
 
 ```powershell
 # 在仓库目录
-.\packaging\install.ps1 -RestartExplorer
+.\packaging\install.ps1
 
 # 或在解压后的安装包目录
-powershell -ExecutionPolicy Bypass -File .\install.ps1 -RestartExplorer
+powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-`-RestartExplorer` 会强制重启 `explorer.exe`，未保存的窗口状态可能丢失，请自行判断。
+回答 `Y` 会立即重启 `explorer.exe`（未保存的窗口状态可能丢失，请自行判断）；回车或回答 `N`
+则不重启，也不会执行其他操作，安装窗口随后自动关闭。非交互环境下不会询问，可加
+`-RestartExplorer` 让脚本直接重启。
 
 ## 配置命令（无需重新打包）
 
@@ -325,7 +335,6 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -RestartExplorer
 | `icon` | `可执行文件名`、`绝对路径` 或 `dll,索引`（如 `shell32.dll,3`）。为空时使用 QuickTools 自身图标。应用执行别名（如 Windows Terminal 的 `wt.exe`）会解析到真正的程序，显示其原生图标 |
 | `scopes` | `directory`、`background`、`drive`、`file`、`multiple`；缺省为前三个 |
 | `extensions` | 只对匹配扩展名的文件显示；多选时要求每个选中项都匹配 |
-| `group` | 相同 `group` 的命令收进同一个二级子菜单 |
 | `requiresProgram` / `requiresEnv` / `requiresPath` | 运行条件；不满足时该命令从菜单中隐藏 |
 | `order` | 排序，越小越靠前 |
 | `action` | `run` / `script`，见下方和完整手册 |
@@ -371,9 +380,9 @@ JSON 写错时菜单回退到内置默认配置，警告写入日志。
 | 对象 | 用途 |
 | --- | --- |
 | `system` | 当前目录、选中项、命令 id/标题/参数、系统已知文件夹、环境变量、JSON、日志、版本 |
-| `fs` | 新建/读写/复制/移动/删除/回收文件与目录、遍历/通配符、文本编码、SHA-256/SHA-512、文件元数据 |
+| `fs` | 新建/读写/复制/移动/删除/回收文件与目录、遍历/通配符、文本编码、SHA-256/SHA-512/MD5、文件元数据 |
 | `proc` | 查找程序、异步/同步进程、stdin 输入、管理员启动、打开文件或 URL、调用 Shell 动词 |
-| `ui` | 内联重命名、选中、文本/文件剪贴板、文件/文件夹选择器、系统通知、提示框、输入框、刷新 |
+| `ui` | 内联重命名、选中、文本/文件剪贴板、文件/文件夹选择器、系统通知、提示框、输入框、进度/加载窗口、刷新 |
 
 例如，在后台模式创建项目并打开 VS Code：
 

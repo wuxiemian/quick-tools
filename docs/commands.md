@@ -46,11 +46,10 @@
 | `icon` | 字符串 | 否 | 可执行文件名、绝对路径或 `dll,索引`（如 `shell32.dll,3`）。为空时显示 QuickTools 图标。 |
 | `scopes` | 字符串数组 | 否 | `directory`、`background`、`drive`、`file`、`multiple`；缺省为前三个。 |
 | `extensions` | 字符串/字符串数组 | 否 | 扩展名过滤，如 `"ps1"` 或 `["ps1", ".psm1"]`（大小写、前导点不敏感）。需要 `scopes` 包含 `file` 或 `multiple`；多选时要求每个选中项都匹配才显示。 |
-| `group` | 字符串 | 否 | 分组名。`group` 相同的命令收进同一个二级子菜单，组内仍按 `order` 排列。 |
 | `requiresProgram` | 字符串/字符串数组 | 否 | 运行条件：这些程序必须能在 PATH/App Paths 中找到，否则菜单中隐藏该命令。 |
 | `requiresEnv` | 字符串/字符串数组 | 否 | 运行条件：这些环境变量必须存在。 |
 | `requiresPath` | 字符串/字符串数组 | 否 | 运行条件：这些路径必须存在。支持 `%VAR%`；相对路径按 `commands.json` 所在目录解析。 |
-| `order` | 数字 | 否 | 越小越靠前，缺省 `100`。组内排序同样使用该值。 |
+| `order` | 数字 | 否 | 越小越靠前，缺省 `100`。 |
 | `action` | 对象/字符串 | 是 | 动作定义，见下文。 |
 
 未知字段不会导致整份配置失效：QuickTools 会写一条警告并忽略该字段（`action` 内部的未知字段同样如此）。可以运行 `--check-config` 查看警告。
@@ -186,9 +185,11 @@
 
 ### `background`
 
-脚本在后台线程执行：
+脚本在独立的 `QuickToolsLauncher.exe` 进程中执行：
 
-- 适合 `proc.runSync`、构建、下载、`git clone` 等耗时任务；
+- Windows 会在右键菜单调用返回约 5 秒后关闭托管扩展的系统 COM 代理（`dllhost.exe`）；
+  独立进程不随代理退出，因此耗时任务和进度/结果窗口不会被中途结束；
+- 适合 `proc.runSync`、构建、下载、`git clone`、大文件哈希等耗时任务；
 - **不能**调用 `ui.beginRename`（没有可用的 Explorer 视图）；
 - 可以调用 `ui.select`、`ui.notify`、`ui.input`、`ui.pickFile`、`ui.toast` 等；
 - 超时默认 60 秒，可设置到 600 秒，或设为 0 不限制墙钟时间。
@@ -382,7 +383,7 @@ system.log("修改时间：" + info.modifiedMs);
 | `readBytes(path)` | Blob | 读取二进制内容，最大 8 MiB。结果支持 `.len`、`.to_array()`、`.as_string()` 等 Blob 操作。 |
 | `writeBytes(path, bytes)` | Path | 写入二进制内容，自动创建父目录，最大 8 MiB。 |
 | `hash(path)` | string | 计算文件的 SHA-256，返回小写十六进制。 |
-| `hash(path, algorithm)` | string | 指定 `sha256`（默认）或 `sha512`；大小写、连字符不敏感。 |
+| `hash(path, algorithm)` | string | 指定 `sha256`（默认）、`sha512` 或 `md5`；大小写、连字符不敏感。 |
 | `appendText(path, text)` | Path | 追加 UTF-8 文本，自动创建父目录。 |
 
 `encoding` 可选值：
@@ -408,7 +409,10 @@ let text = fs.readText("legacy.txt", #{ encoding: "ansi" });
 
 system.log("sha256=" + fs.hash("data.bin"));
 system.log("sha512=" + fs.hash("data.bin", "sha512"));
+system.log("md5=" + fs.hash("data.bin", "md5"));
 ```
+
+> `md5` 仅用于兼容仍只公布 MD5 的旧下载页；安全校验请使用 SHA-256。
 
 #### 复制、移动、删除、回收
 
@@ -535,6 +539,10 @@ proc.run(program, args, options)
 
 结果 map 字段：`exited`、`code`、`timedOut`、`stdout`、`stderr`。
 
+脚本结束后，通过 `proc.run` 启动的子进程会继续运行，但捕获 `stdout` / `stderr` 的读取线程属于
+脚本进程，会随脚本进程退出而关闭。需要拿到完整输出或让子进程可靠地写完输出，请在脚本内调用
+`.wait()` / `.waitFor()`，或直接使用 `runSync`。
+
 ```rhai
 let p = proc.run("cmd.exe", ["/C", "ping", "127.0.0.1", "-n", "2"]);
 let result = p.wait(5000);
@@ -629,6 +637,16 @@ proc.shellVerb("WeTypeFileTransfer", system.selected[0]);
 | `pickFolder()` / `pickFolder(options)` | map | 选择文件夹，返回结构同上。 |
 | `toast(text)` | () | 显示 Windows 通知气泡，不阻塞脚本。 |
 | `toast(text, options)` | () | `options.title`（默认 `QuickTools`）、`options.durationMs`（默认 5000，范围 1000–30000）。 |
+| `progress(text)` | () | 显示带取消按钮的进度窗口，`text` 是主标题。`fs.hash` 会自动更新进度。 |
+| `progress(text, options)` | () | `options.title`（默认 `QuickTools`）。 |
+| `progressDone()` | () | 关闭进度窗口；脚本结束时也会自动关闭。 |
+| `loading(text)` | () | 显示加载窗口（不确定进度，无取消按钮），适合无法报告进度的耗时操作。 |
+| `loading(text, options)` | () | `options.title`（默认 `QuickTools`）。 |
+| `loadingDone()` | () | 关闭加载窗口；脚本结束时也会自动关闭。 |
+
+`ui.toast` 的托盘气泡由脚本所在进程持有：`background` 模式会在气泡到期后才退出该进程；`inline`
+模式的宿主进程会在菜单调用返回约 5 秒后被 Windows 关闭，气泡可能提前消失。需要让用户确认看到的
+提示，请使用 `ui.notify`（阻塞对话框）或把脚本改为 `background` 模式。
 
 选择器的 `options`：
 
@@ -651,6 +669,40 @@ if picked.ok {
 
 ui.toast("处理完成", #{ title: "QuickTools", durationMs: 3000 });
 ```
+
+进度窗口和加载窗口：
+
+```rhai
+// 计算哈希：显示文件名、百分比和“取消”按钮
+ui.progress("正在计算哈希");
+let cancelled = false;
+try {
+    for path in files {
+        system.log(path.name + " = " + fs.hash(path, "sha256"));
+    }
+} catch (err) {
+    if err == "已取消" { cancelled = true; } else { throw err; }
+}
+ui.progressDone();
+if !cancelled {
+    ui.notify("计算完成");
+}
+
+// 任何耗时操作：不需要报告进度，加载动画也会持续运行
+ui.loading("正在同步文件");
+proc.runSync("robocopy", ["src", "dst"], #{ timeoutMs: 0 });
+ui.loadingDone();
+```
+
+- 窗口运行在独立的 UI 线程上，自带消息循环；即使脚本线程阻塞在 `proc.runSync`、
+  `proc.wait` 等调用里，加载动画也不会卡住。两个模式都可以使用。
+- `ui.progress` 带“取消”按钮，`fs.hash` 会在计算过程中自动更新文件名、总量和百分比；
+  点击取消后 `fs.hash` 抛出 `已取消`。`ui.loading` 不带取消按钮，用于无法报告进度的操作。
+- 窗口已打开时再次调用只更新文字，不会重复打开；`progressDone` / `loadingDone`
+  都会关闭当前窗口。
+- 关闭窗口（取消、Esc 或右上角 ×）会把窗口标记为已取消；如果此时 `fs.hash` 正在运行，
+  它会立即停止并抛出 `已取消`。其他前台调用不会被中断。
+- 脚本正常结束或抛出错误时，尚未关闭的窗口会自动关闭；`dry-run` 下只写日志。
 
 dry-run 下选择器不会弹出，返回 `ok: false`、`dryRun: true`；`toast` 只写日志。选择器等待用户操作的时间不计入脚本超时。
 
@@ -1020,7 +1072,7 @@ QuickToolsLauncher.exe --version
 
 | 选项 | 说明 |
 | --- | --- |
-| `--list [--json]` | 列出命令；`--json` 输出完整字段（包括 requirements、group、action）。 |
+| `--list [--json]` | 列出命令；`--json` 输出完整字段（包括 requirements、action）。 |
 | `--check-config` | 校验配置与脚本语法；运行条件不满足时输出提示。 |
 | `--check-icons` | 检查 `icon` 是否能解析为文件或程序。 |
 | `--init-config` | 创建默认配置文件并输出路径。 |
@@ -1127,9 +1179,9 @@ if !token.ok { throw "已取消"; }
 
 `ui.input` 取消时返回空字符串；`ui.inputResult` 的 `ok` 才是可靠的取消判断。
 
-### 6.14 条件显示、分组和动态标题
+### 6.14 条件显示和动态标题
 
-下面的命令只在安装了 VS Code 时出现，放在“开发工具”子菜单下，并在多选时显示选中数量：
+下面的命令只在安装了 VS Code 时出现，并在多选时显示选中数量：
 
 ```json
 {
@@ -1137,7 +1189,6 @@ if !token.ok { throw "已取消"; }
   "title": "用 VS Code 打开（{count} 项）",
   "description": "在 VS Code 中打开选中的文件",
   "icon": "Code.exe",
-  "group": "开发工具",
   "scopes": ["file", "multiple"],
   "requiresProgram": "Code.exe",
   "order": 10,
@@ -1151,7 +1202,13 @@ if !token.ok { throw "已取消"; }
 ```
 
 `requiresProgram` / `requiresEnv` / `requiresPath` 不满足时，命令不会出现在菜单里；`--check-config`
-会给出提示。`group` 相同的命令会自动收进同一个二级子菜单。
+会给出提示。
+
+Windows 11 的现代右键菜单只支持「根命令 + 一层子命令」，子命令不能再包含子命令，即使把
+QuickTools 放进「应用扩展」也是如此；现代菜单也不渲染 `ECF_SEPARATORBEFORE` /
+`ECF_SEPARATORAFTER` 分隔线。因此 QuickTools **不支持 `group` 分组或嵌套子菜单**。配置里
+如果出现 `group`，会被当作无法识别的字段忽略并在日志中给出警告。需要组织命令时，可以用
+`title` 前缀（如「Git：提交」）和 `order` 排序来区分。
 
 ### 6.15 按通配符批量备份
 
@@ -1180,6 +1237,92 @@ if !token.ok { throw "已取消"; }
 }
 ```
 
+### 6.16 查看 SHA-256（进度窗口与取消）
+
+`ui.progress` 显示主标题和取消按钮，`fs.hash` 会自动更新文件名、当前进度和百分比。计算多个文件时先更新标题，再逐个计算；用户取消后 `fs.hash` 抛出 `已取消`，脚本自行决定是否提示。
+
+```json
+{
+  "id": "view-sha256",
+  "title": "查看 SHA-256",
+  "description": "计算选中文件的 SHA-256，可随时取消",
+  "icon": "shell32.dll,70",
+  "scopes": ["file", "multiple"],
+  "order": 90,
+  "action": {
+    "type": "script",
+    "mode": "background",
+    "timeoutMs": 0,
+    "source": [
+      "if system.selected.is_empty() { throw \"没有选中文件\"; }",
+      "ui.progress(\"正在计算 SHA-256\");",
+      "let count = 0;",
+      "let cancelled = false;",
+      "let text = \"\";",
+      "try {",
+      "    for path in system.selected {",
+      "        count += 1;",
+      "        ui.progress(\"正在计算 SHA-256（\" + count + \"/\" + system.selected.len + \"）\");",
+      "        if text != \"\" { text += \"\\n\\n\"; }",
+      "        text += path.name + \"\\n\" + fs.hash(path, \"sha256\");",
+      "    }",
+      "} catch (err) {",
+      "    if err == \"已取消\" { cancelled = true; } else { throw err; }",
+      "}",
+      "ui.progressDone();",
+      "if cancelled {",
+      "    ui.notify(\"已取消\");",
+      "} else {",
+      "    ui.notify(text);",
+      "}"
+    ]
+  }
+}
+```
+
+`timeoutMs: 0` 让大文件计算不受墙钟时间限制；取消仍然立即生效。把 `fs.hash` 的第二个参数换成 `"md5"` 即可查看 MD5。
+
+### 6.17 复制目录到备份（加载窗口）
+
+有些操作无法报告进度，例如整目录复制或外部程序。用 `ui.loading` 显示不确定进度的加载窗口，脚本线程阻塞时动画仍然继续。
+
+```json
+{
+  "id": "backup-folder",
+  "title": "复制当前目录到备份",
+  "description": "复制到同级的“目录名-backup”，期间显示加载窗口",
+  "icon": "shell32.dll,4",
+  "scopes": ["directory", "background"],
+  "order": 91,
+  "action": {
+    "type": "script",
+    "mode": "background",
+    "timeoutMs": 0,
+    "source": [
+      "let source = system.baseDir;",
+      "let target = source.parent.join(source.name + \"-backup\");",
+      "let proceed = true;",
+      "if target.isDir {",
+      "    proceed = ui.confirm(\"目标已存在：\" + target.path + \"\\n继续将覆盖其中的同名文件。是否继续？\");",
+      "}",
+      "if proceed {",
+      "    ui.loading(\"正在复制到 \" + target.name);",
+      "    try {",
+      "        fs.copyDir(source, target, #{ conflict: \"overwrite\" });",
+      "    } catch (err) {",
+      "        ui.loadingDone();",
+      "        throw err;",
+      "    }",
+      "    ui.loadingDone();",
+      "    ui.notify(\"备份完成：\" + target.path);",
+      "}"
+    ]
+  }
+}
+```
+
+复制期间没有可用的百分比，加载窗口只显示动画和主标题；`ui.loadingDone` 关闭窗口。`ui.confirm` 的等待时间不计入脚本超时。
+
 ---
 
 ## 7. 故障排查
@@ -1189,7 +1332,7 @@ if !token.ok { throw "已取消"; }
 | 菜单没有出现命令 | 检查 `scopes` 是否包含当前右键位置、`extensions` 是否匹配文件扩展名、`requiresProgram` / `requiresEnv` / `requiresPath` 是否满足；运行 `--check-config` 或 `--list` 查看实际加载结果。 |
 | `.ps1` 文件没有 pwsh 命令 | 确认 `scopes` 包含 `file`、`extensions` 包含 `ps1`。多选时还需要 `scopes` 包含 `multiple`，并且所有选中项都匹配扩展名。 |
 | 图标显示为默认图标 | 运行 `--check-icons` 查看无法解析的图标来源；图标首次解析成功后会缓存，修改 `icon` 后缓存会自动失效。 |
-| 命令没有分组 | 确认 `group` 字段拼写一致；相同 `group` 的命令才会进入同一个子菜单。 |
+| 配置了 `group` 但没有分组 | Windows 11 现代右键菜单只支持一层子命令，不支持分组/嵌套子菜单；`group` 已被移除，出现时会被忽略并记录警告。请改用 `title` 前缀和 `order` 组织命令。 |
 | 修改配置不生效 | QuickTools 每次打开菜单重新读取配置；确认编辑的是 `%LOCALAPPDATA%\QuickTools\commands.json`。 |
 | JSON 报错 | 菜单会回退到内置默认配置，并写警告日志；运行 `--check-config` 查看具体位置。 |
 | 脚本语法错误 | 运行 `--check-config`；脚本文件路径相对于配置目录。 |
