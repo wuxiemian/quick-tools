@@ -278,6 +278,7 @@ name = "quicktools-shell"
 version = "1.2.0"
 dependencies = [
  "quicktools-core",
+ "serde_json",
  "windows",
  "windows-core",
 ]

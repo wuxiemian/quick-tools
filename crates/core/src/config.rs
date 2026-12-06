@@ -33,6 +33,16 @@ impl Scope {
         }
     }
 
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Directory => "directory",
+            Self::Background => "background",
+            Self::Drive => "drive",
+            Self::File => "file",
+            Self::Multiple => "multiple",
+        }
+    }
+
     fn default_scopes() -> Vec<Self> {
         vec![Self::Directory, Self::Background, Self::Drive]
     }
@@ -229,6 +239,43 @@ pub struct Invocation {
     pub scope: Scope,
     pub base_dir: Option<PathBuf>,
     pub selected: Vec<PathBuf>,
+}
+
+/// One command invocation handed from the Explorer extension to a separate
+/// `QuickToolsLauncher.exe` process.
+///
+/// The packaged COM surrogate that hosts the shell extension is shut down by
+/// Windows a few seconds after `Invoke` returns. Detached threads inside it do
+/// not keep it alive, so long-running commands (run actions and background
+/// scripts) and their dialogs or progress windows are killed mid-flight. Those
+/// commands are serialized to a temporary JSON file and executed by the
+/// launcher instead, which owns its own lifetime.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShellRequest {
+    pub command_id: String,
+    pub scope: String,
+    pub base_dir: Option<PathBuf>,
+    pub selected: Vec<PathBuf>,
+}
+
+impl ShellRequest {
+    pub fn new(command_id: impl Into<String>, invocation: &Invocation) -> Self {
+        Self {
+            command_id: command_id.into(),
+            scope: invocation.scope.as_str().to_string(),
+            base_dir: invocation.base_dir.clone(),
+            selected: invocation.selected.clone(),
+        }
+    }
+
+    pub fn invocation(&self) -> Option<Invocation> {
+        Some(Invocation {
+            scope: Scope::parse(&self.scope)?,
+            base_dir: self.base_dir.clone(),
+            selected: self.selected.clone(),
+        })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1146,5 +1193,28 @@ mod tests {
         assert!(warnings
             .iter()
             .any(|warning| warning.contains("source 或 file")));
+    }
+
+    #[test]
+    fn shell_request_roundtrips() {
+        let invocation = Invocation {
+            scope: Scope::Multiple,
+            base_dir: Some(PathBuf::from(r"D:\work")),
+            selected: vec![
+                PathBuf::from(r"D:\work\a b.txt"),
+                PathBuf::from(r"D:\work\c.txt"),
+            ],
+        };
+        let request = ShellRequest::new("hash-md5", &invocation);
+        let text = serde_json::to_string(&request).expect("serialize");
+        assert!(text.contains("\"commandId\":\"hash-md5\""));
+        assert!(text.contains("\"scope\":\"multiple\""));
+
+        let decoded: ShellRequest = serde_json::from_str(&text).expect("deserialize");
+        assert_eq!(decoded.command_id, "hash-md5");
+        let restored = decoded.invocation().expect("valid scope");
+        assert_eq!(restored.scope, Scope::Multiple);
+        assert_eq!(restored.base_dir, invocation.base_dir);
+        assert_eq!(restored.selected, invocation.selected);
     }
 }

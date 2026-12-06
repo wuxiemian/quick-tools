@@ -27,6 +27,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -67,6 +68,42 @@ const MAX_EXPR_DEPTH: usize = 64;
 const MAX_STRING_SIZE: usize = 8 * 1024 * 1024;
 const MAX_ARRAY_SIZE: usize = 10_000;
 const MAX_MAP_SIZE: usize = 10_000;
+
+// ---------------------------------------------------------------------------
+// Detached workers
+// ---------------------------------------------------------------------------
+
+/// Worker tasks that outlive the script that started them: tray notifications
+/// and threads that write stdin to an asynchronously launched process.
+static PENDING_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+struct WorkerGuard;
+
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        PENDING_WORKERS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn track_worker() -> WorkerGuard {
+    PENDING_WORKERS.fetch_add(1, Ordering::AcqRel);
+    WorkerGuard
+}
+
+/// Waits up to `timeout` for workers started by scripts to finish.
+///
+/// A script process (the launcher) owns these threads. It must not exit while
+/// they are still running, otherwise tray notifications disappear early and
+/// stdin that is still being written to a child process is truncated.
+pub fn wait_for_detached_workers(timeout: Duration) {
+    let started = Instant::now();
+    while PENDING_WORKERS.load(Ordering::Acquire) > 0 {
+        if started.elapsed() >= timeout {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Runtime context
@@ -1862,7 +1899,9 @@ impl ProcApi {
             .map_err(|error| format!("启动进程失败 {resolved}：{error}"))?;
         if let Some(input) = options.input.clone() {
             if let Some(mut stdin) = child.stdin.take() {
+                let guard = track_worker();
                 std::thread::spawn(move || {
+                    let _guard = guard;
                     use std::io::Write;
                     let _ = stdin.write_all(input.as_bytes());
                 });
@@ -2702,7 +2741,9 @@ impl UiApi {
             return Ok(());
         }
         let text = text.to_owned();
+        let guard = track_worker();
         std::thread::spawn(move || {
+            let _guard = guard;
             if let Err(error) = platform::toast(&text, &title, duration_ms as u64) {
                 log::warn(&format!("显示通知失败：{error}"));
             }

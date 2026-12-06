@@ -15,7 +15,7 @@ pub mod template;
 pub use config::{
     config_dir, config_path, ensure_config_file, load_config, load_config_cached, Action,
     CommandRequirements, CommandSpec, ErrorUi, Invocation, LoadedConfig, Scope, ScriptMode,
-    ScriptSpec,
+    ScriptSpec, ShellRequest,
 };
 pub use host::{HeadlessHost, Host};
 pub use launch::{execute, ExecutionContext};

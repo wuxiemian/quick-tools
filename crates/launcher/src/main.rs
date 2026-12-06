@@ -7,7 +7,7 @@
 use quicktools_core::config::{Action, Scope};
 use quicktools_core::{
     config_dir, ensure_config_file, load_config, CommandSpec, ExecutionContext, HeadlessHost,
-    Invocation,
+    Invocation, ShellRequest,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -27,6 +27,7 @@ fn usage() {
          QuickToolsLauncher --open-log\n\
          QuickToolsLauncher --version\n\
          QuickToolsLauncher --command <id> [--path <目录>] [--scope directory|background|drive|file|multiple] [--param key=value]... [--dry-run]\n\
+         QuickToolsLauncher --shell-invoke <请求文件>（内部使用）\n\
          \n\
          全局选项：--config <文件> 使用指定的配置文件\n\
          \n\
@@ -129,6 +130,46 @@ fn open_with_shell(path: &Path) -> Result<(), String> {
         .map_err(|error| format!("无法打开 {}：{error}", path.display()))
 }
 
+/// Executes a command request written by the Explorer shell extension.
+///
+/// The extension uses this mode for run actions and background scripts because
+/// the packaged COM surrogate that hosts it is torn down a few seconds after
+/// `Invoke` returns. This process owns its own lifetime, so the command and its
+/// windows can run as long as needed.
+fn execute_shell_request(
+    path: &Path,
+    config: &quicktools_core::LoadedConfig,
+) -> Result<(), String> {
+    let payload = std::fs::read(path)
+        .map_err(|error| format!("无法读取命令请求 {}：{error}", path.display()))?;
+    let _ = std::fs::remove_file(path);
+    let request: ShellRequest =
+        serde_json::from_slice(&payload).map_err(|error| format!("命令请求格式无效：{error}"))?;
+    let invocation = request
+        .invocation()
+        .ok_or_else(|| format!("无法识别作用域：{}", request.scope))?;
+    let spec = config
+        .commands
+        .iter()
+        .find(|command| command.id == request.command_id)
+        .cloned()
+        .ok_or_else(|| format!("找不到命令：{}", request.command_id))?;
+    if !spec.matches(&invocation) {
+        return Err(format!(
+            "命令 {} 不适用于当前路径/作用域 {:?}（scopes：{:?}，extensions：{:?}）",
+            spec.id, invocation.scope, spec.scopes, spec.extensions
+        ));
+    }
+    let context = ExecutionContext::new(false, Rc::new(HeadlessHost));
+    let result = quicktools_core::execute(&spec, &invocation, &context);
+    // `ui.toast` and asynchronous stdin writers run on detached threads owned by
+    // this process. Keep it alive until they finish (35s covers the maximum
+    // toast duration of 30s), otherwise they are torn down with the process as
+    // soon as the script returns.
+    quicktools_core::script::wait_for_detached_workers(std::time::Duration::from_secs(35));
+    result
+}
+
 fn main() {
     #[cfg(windows)]
     unsafe {
@@ -160,6 +201,7 @@ fn main() {
     let mut command_id: Option<String> = None;
     let mut path: Option<PathBuf> = None;
     let mut scope: Option<Scope> = None;
+    let mut shell_invoke: Option<PathBuf> = None;
     let mut params: BTreeMap<String, serde_json::Value> = BTreeMap::new();
 
     let mut index = 0;
@@ -208,6 +250,10 @@ fn main() {
             "--command" => {
                 index += 1;
                 command_id = args.get(index).cloned();
+            }
+            "--shell-invoke" => {
+                index += 1;
+                shell_invoke = args.get(index).map(PathBuf::from);
             }
             "--path" => {
                 index += 1;
@@ -266,6 +312,15 @@ fn main() {
     let config = load_config();
     for warning in &config.warnings {
         eprintln!("[警告] {warning}");
+    }
+
+    if let Some(request_path) = shell_invoke {
+        if let Err(error) = execute_shell_request(&request_path, &config) {
+            quicktools_core::log::error(&format!("命令执行失败：{error}"));
+            eprintln!("命令执行失败：{error}");
+            std::process::exit(1);
+        }
+        return;
     }
 
     let mut failed = false;

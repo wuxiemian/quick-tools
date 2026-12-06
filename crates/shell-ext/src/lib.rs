@@ -13,12 +13,15 @@ mod icons;
 use quicktools_core::log;
 use quicktools_core::{
     load_config_cached, Action, CommandSpec, ExecutionContext, Host, Invocation, Scope, ScriptMode,
+    ShellRequest,
 };
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -456,6 +459,79 @@ fn spawn_execute(spec: Arc<CommandSpec>, invocation: Invocation) {
     }
 }
 
+/// `CREATE_NO_WINDOW`: start the console-subsystem launcher without allocating
+/// a console window.
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Runs a command in an independent `QuickToolsLauncher.exe` process.
+///
+/// The packaged COM surrogate (`dllhost.exe`) that hosts this DLL is shut down
+/// by Windows a few seconds after `Invoke` returns. A detached thread does not
+/// keep it alive, so long-running scripts, UAC prompts and progress/result
+/// windows are killed mid-flight. The launcher process owns its own lifetime,
+/// so the work survives no matter how long it takes.
+fn spawn_external(spec: &CommandSpec, invocation: &Invocation) -> bool {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    let Some(launcher) = module_dir()
+        .map(|dir| dir.join("QuickToolsLauncher.exe"))
+        .filter(|path| path.is_file())
+    else {
+        log::error("找不到 QuickToolsLauncher.exe，无法在独立进程中执行命令");
+        return false;
+    };
+
+    let request = ShellRequest::new(&spec.id, invocation);
+    let payload = match serde_json::to_vec(&request) {
+        Ok(payload) => payload,
+        Err(error) => {
+            log::error(&format!("序列化命令请求失败：{error}"));
+            return false;
+        }
+    };
+
+    let dir = quicktools_core::config_dir().join("requests");
+    if let Err(error) = std::fs::create_dir_all(&dir) {
+        log::error(&format!("无法创建命令请求目录 {}：{error}", dir.display()));
+        return false;
+    }
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or_default();
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let path = dir.join(format!(
+        "invoke-{}-{stamp}-{sequence}.json",
+        std::process::id()
+    ));
+    if let Err(error) = std::fs::write(&path, payload) {
+        log::error(&format!("写入命令请求失败 {}：{error}", path.display()));
+        return false;
+    }
+
+    match Command::new(&launcher)
+        .arg("--shell-invoke")
+        .arg(&path)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+    {
+        Ok(child) => {
+            log::info(&format!(
+                "已将命令 {} 交给独立进程执行（pid {}）",
+                spec.id,
+                child.id()
+            ));
+            true
+        }
+        Err(error) => {
+            log::error(&format!("启动 QuickToolsLauncher.exe 失败：{error}"));
+            let _ = std::fs::remove_file(&path);
+            false
+        }
+    }
+}
+
 /// Host used by background scripts. It has no Explorer site, so inline rename
 /// is unavailable, but shell selection and the clipboard still work.
 struct BackgroundHost;
@@ -625,6 +701,40 @@ fn build_menu_commands(
         .collect()
 }
 
+/// Runs a command that has already been checked against the invocation.
+fn invoke_command(context: &Rc<CommandContext>, spec: &Arc<CommandSpec>, invocation: &Invocation) {
+    match &spec.action {
+        Action::Run { .. } => invoke_external(spec, invocation),
+        Action::Script(script) => match script.mode {
+            // Inline scripts block `Invoke`, which keeps the surrogate alive
+            // until the script finishes; they can use the Explorer host (inline
+            // rename, current view selection).
+            ScriptMode::Inline => {
+                let host: Rc<dyn Host> = Rc::new(ExplorerHost {
+                    context: context.clone(),
+                });
+                let execution = ExecutionContext::new(false, host);
+                if let Err(error) = quicktools_core::execute(spec, invocation, &execution) {
+                    log::error(&format!("命令 {} 执行失败：{error}", spec.id));
+                }
+            }
+            // Background scripts must outlive `Invoke`, so they run outside the
+            // short-lived surrogate. `run` actions do the same because UAC and
+            // error dialogs may keep them busy for a while.
+            ScriptMode::Background => invoke_external(spec, invocation),
+        },
+    }
+}
+
+fn invoke_external(spec: &Arc<CommandSpec>, invocation: &Invocation) {
+    if !spawn_external(spec, invocation) {
+        // Fall back to a detached thread when the launcher is missing. Long
+        // commands may still be cut off, but a short-lived run is better than
+        // silently doing nothing.
+        spawn_execute(spec.clone(), invocation.clone());
+    }
+}
+
 #[implement(IExplorerCommand, IObjectWithSite, Agile = false)]
 struct RootCommand {
     context: Rc<CommandContext>,
@@ -779,31 +889,16 @@ impl IExplorerCommand_Impl for SubCommand_Impl {
             ));
             return Ok(());
         }
-        match &self.spec.action {
-            Action::Run { .. } => spawn_execute(self.spec.clone(), invocation),
-            Action::Script(script) => match script.mode {
-                ScriptMode::Inline => {
-                    let host: Rc<dyn Host> = Rc::new(ExplorerHost {
-                        context: self.context.clone(),
-                    });
-                    let context = ExecutionContext::new(false, host);
-                    if let Err(error) = quicktools_core::execute(&self.spec, &invocation, &context)
-                    {
-                        log::error(&format!("命令 {} 执行失败：{error}", self.spec.id));
-                    }
-                }
-                ScriptMode::Background => spawn_execute(self.spec.clone(), invocation),
-            },
-        }
+        invoke_command(&self.context, &self.spec, &invocation);
         Ok(())
     }
 
     fn GetFlags(&self) -> Result<u32> {
+        let mut flags = 0u32;
         if self.spec.is_elevated() {
-            Ok(ECF_HASLUASHIELD.0 as u32)
-        } else {
-            Ok(0)
+            flags |= ECF_HASLUASHIELD.0 as u32;
         }
+        Ok(flags)
     }
 
     fn EnumSubCommands(&self) -> Result<IEnumExplorerCommand> {
