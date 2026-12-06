@@ -254,7 +254,7 @@ dependencies = [
 
 [[package]]
 name = "quicktools-core"
-version = "1.2.0"
+version = "1.2.3"
 dependencies = [
  "md-5",
  "rhai",
@@ -266,7 +266,7 @@ dependencies = [
 
 [[package]]
 name = "quicktools-launcher"
-version = "1.2.0"
+version = "1.2.3"
 dependencies = [
  "quicktools-core",
  "serde_json",
@@ -275,7 +275,7 @@ dependencies = [
 
 [[package]]
 name = "quicktools-shell"
-version = "1.2.0"
+version = "1.2.3"
 dependencies = [
  "quicktools-core",
  "serde_json",
