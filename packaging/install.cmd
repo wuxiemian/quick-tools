@@ -7,8 +7,8 @@ popd
 echo.
 if not "%result%"=="0" (
     echo QuickTools installation failed. Exit code: %result%.
+    pause
 ) else (
     echo QuickTools installation completed.
 )
-pause
 exit /b %result%

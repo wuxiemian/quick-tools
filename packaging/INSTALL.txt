@@ -9,7 +9,8 @@
    - 如果 %LOCALAPPDATA%\QuickTools\commands.json 不存在，写入默认示例配置；
      并把 commands.md 与 commands.schema.json 复制到配置目录。
 3. 同一张证书重复安装不会再次导入；CI 的每个新版本可能使用新证书，更新时会新增一张并在同一次 UAC 中清理旧证书。
-4. 安装完成后，按提示重启资源管理器或注销/重新登录。
+4. 安装完成后会询问是否立即重启资源管理器：输入 Y 立即重启；直接回车或输入 N 则不重启，
+   命令窗口会自动关闭。也可以在 PowerShell 中运行 .\install.ps1 -RestartExplorer 自动重启。
 5. 卸载：双击 uninstall.cmd。默认会用一次 UAC 批量移除当前用户和本机 TrustedPeople 中的所有 QuickTools 发布证书，但保留命令配置与日志；如需保留证书，可在 PowerShell 中运行 .\uninstall.ps1 -KeepCertificate。
    注意：从 Windows“设置 → 已安装的应用”卸载不会执行本脚本，证书会保留。
 

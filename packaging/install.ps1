@@ -286,19 +286,40 @@ try {
     Write-Host "安装完成："
     $packages | Select-Object Name, Version, PackageFullName, InstallLocation | Format-List
 
-    if ($RestartExplorer) {
-        Write-Host "正在重启资源管理器..."
-        Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue
-    }
-    else {
-        Write-Host "首次安装、新增包或更新清单后，需要重启资源管理器（或重新登录）才能加载新的右键菜单。" -ForegroundColor Yellow
-        Write-Host "也可以重新运行安装脚本并添加 -RestartExplorer 自动重启。" -ForegroundColor Yellow
-    }
-
     Write-Host ""
     Write-Host "在资源管理器中右键文件夹或文件夹空白处，打开一级「快捷工具」，其中第一项为「新建文件夹」。"
     Write-Host "如菜单仍出现在「应用扩展」中，可在「设置 > 个性化 > 上下文菜单」中把 QuickTools 切到主菜单。"
     Write-Host "命令配置可在菜单打开前随时修改：$configPath"
+
+    # 最后一步：首次安装或更新后，Explorer 会缓存旧 DLL，需要重启才能加载新菜单。
+    # 确认则重启资源管理器；取消则什么也不做，安装窗口随后自动关闭。
+    $restart = [bool]$RestartExplorer
+    if (-not $restart -and [Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
+        Write-Host ""
+        Write-Host "首次安装、新增包或更新清单后，需要重启资源管理器才能加载新的右键菜单。" -ForegroundColor Yellow
+        try {
+            $answer = Read-Host "是否立即重启资源管理器？(Y/N)"
+        }
+        catch {
+            $answer = ""
+        }
+        if ($answer -match '^\s*(y|yes|是)\s*$') {
+            $restart = $true
+        }
+        else {
+            $restart = $false
+        }
+    }
+    elseif (-not $restart) {
+        Write-Host ""
+        Write-Host "首次安装、新增包或更新清单后，需要重启资源管理器（或重新登录）才能加载新的右键菜单。" -ForegroundColor Yellow
+        Write-Host "也可以重新运行安装脚本并添加 -RestartExplorer 自动重启。" -ForegroundColor Yellow
+    }
+
+    if ($restart) {
+        Write-Host "正在重启资源管理器..."
+        Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue
+    }
 }
 finally {
     Remove-Item $tempCertificate -Force -ErrorAction SilentlyContinue
