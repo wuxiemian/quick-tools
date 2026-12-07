@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-QuickTools 是一个由配置驱动的 Windows 11 资源管理器右键菜单扩展。它以带包标识的 MSIX 安装，通过原生 COM `IExplorerCommand` 接入 Windows 11 新版右键菜单。菜单命令不写死在程序里，而是在每次打开菜单时从 `%LOCALAPPDATA%\QuickTools\commands.json` 读取。
+QuickTools 是一个由配置驱动的 Windows 资源管理器右键菜单扩展。它以带包标识的 MSIX 安装，通过原生 COM `IExplorerCommand` 接入 Windows 11 新版右键菜单和 Windows 10/11 的经典右键菜单。菜单命令不写死在程序里，而是在每次打开菜单时从 `%LOCALAPPDATA%\QuickTools\commands.json` 读取。
 
 你可以把常用程序、终端、脚本和文件操作放进右键菜单。普通命令只需编辑 JSON；复杂流程可以用内置的 Rhai 脚本完成。增删命令不需要重新打包、重新安装或重启资源管理器。
 
@@ -10,11 +10,11 @@ QuickTools 是一个由配置驱动的 Windows 11 资源管理器右键菜单扩
 
 ## 功能特性
 
-- **原生 Windows 11 菜单集成**：带包标识的 MSIX + COM `IExplorerCommand`，出现在文件夹、文件夹空白处、驱动器根目录；文件上是否出现由命令的作用域和扩展名过滤决定。没有常驻服务或托盘程序，菜单打开时才由系统 COM 代理加载。
+- **原生 Windows 10/11 菜单集成**：带包标识的 MSIX + COM `IExplorerCommand`，在 Windows 11 新版右键菜单和 Windows 10/11 的经典右键菜单中可用，出现在文件夹、文件夹空白处、驱动器根目录；文件上是否出现由命令的作用域和扩展名过滤决定。没有常驻服务或托盘程序，菜单打开时才由系统 COM 代理加载。
 - **配置驱动，改完即生效**：每次打开菜单都会重新读取 `commands.json`（按修改时间和大小缓存），新增/删除/修改命令不需要重新打包或重启资源管理器。
 - **两种动作类型**：启动程序（`run`）和执行 Rhai 脚本（`script`）。可使用脚本实现复杂的功能。
 - **启动程序**：支持 PATH / App Paths 查找、绝对路径、参数占位符（`{path}`、`{file}`、`{fileName}`、`{stem}`、`{extension}`、`{count}`、`{files}` 等）；多选时 `{files}` 可作为独立参数传给程序；`elevated: true` 通过 UAC 提权并自动合成系统盾牌，`errorUi: "dialog"` 可在启动失败时弹窗。
-- **按位置、文件类型和运行条件显示**：`scopes` 支持 `directory`、`background`、`drive`、`file`、`multiple`；`extensions` 可按扩展名过滤（多选时要求每个文件都匹配）；`requiresProgram` / `requiresEnv` / `requiresPath` 可让命令只在满足条件时出现。受 Windows 11 现代菜单限制，不支持分组或嵌套子菜单（见下方“功能边界”）。
+- **按位置、文件类型和运行条件显示**：`scopes` 支持 `directory`、`background`、`drive`、`file`、`multiple`；`extensions` 可按扩展名过滤（多选时要求每个文件都匹配）；`requiresProgram` / `requiresEnv` / `requiresPath` 可让命令只在满足条件时出现。受 Windows 11 现代菜单限制（经典菜单也保持一层平铺），不支持分组或嵌套子菜单（见下方“功能边界”）。
 - **Rhai 脚本**：提供 `system`、`fs`、`proc`、`ui` 四组内置对象，可读写文本/二进制文件（支持 UTF-8、UTF-16、ANSI 编码）、计算 SHA-256/SHA-512/MD5、遍历目录和通配符查找、解析/生成 JSON、复制/移动/删除/回收（支持冲突策略）、访问系统已知文件夹、启动进程并向 stdin 写入输入、提权、调用其他软件注册的 Shell 动词、读写剪贴板、文件/文件夹选择器、系统通知、自绘对话框、带取消按钮的进度窗口和独立线程加载窗口、在 Explorer 中选中项目；支持 inline / background 模式、超时、错误提示策略、脚本导入和命令参数。
 - **Explorer 深度集成**：`fs.newFolder` 创建目录后，`ui.beginRename` 可复用当前 Explorer 视图进入内联重命名；脚本还能选中、定位、刷新视图。
 - **可调试**：附带 `QuickToolsLauncher.exe`，支持 `--list [--json]`、`--check-config`、`--check-icons`、`--param`、`--open-config`、`--open-log` 和 `--dry-run`；运行日志写入 `%LOCALAPPDATA%\QuickTools\logs\shell.log`，并按大小自动轮转。
@@ -60,11 +60,11 @@ QuickTools 是一个由配置驱动的 Windows 11 资源管理器右键菜单扩
 
 | 项目 | 说明 |
 | --- | --- |
-| 操作系统 | Windows 11 x64 客户端。MSIX 清单最低版本为 `10.0.22000.0`（Windows 11 21H2）；开发和主要验证环境为 Windows 11 26H2。建议使用仍在微软支持期内的 Windows 11 版本，更旧的版本未逐一实测。 |
+| 操作系统 | Windows 10 x64 2004（`10.0.19041.0`）及更高版本，以及 Windows 11 x64 21H2（`10.0.22000.0`）及更高版本。Windows 10 推荐 LTSC 2021（19044）/ 22H2（19045）；Windows 11 开发与主要验证环境为 26H2。更旧的 Windows 10 版本未列入支持范围，更旧的 Windows 11 版本未逐一实测。 |
 | 处理器架构 | 仅 x64。当前不提供 ARM64 安装包，ARM64 设备未验证。 |
-| Windows 10 | 不支持。MSIX 清单最低要求 Windows 11 21H2。 |
+| Windows 10 | 支持 2004（19041）及以上 x64 客户端，使用经典右键菜单。1809–1909 需要额外处理旁加载策略，未列入支持范围。 |
 | Windows Server | 未测试，不作为支持平台。 |
-| 右键菜单版本 | 仅出现在 Windows 11 新版右键菜单中；不会出现在「显示更多选项」的经典菜单里。 |
+| 右键菜单版本 | Windows 10：经典右键菜单。Windows 11：新版右键菜单和「显示更多选项」经典菜单，同一个「快捷工具」入口会同时出现在两种菜单中（已在 26H2 实测）；Windows 11 经典菜单的文件项由安装脚本补充一个按用户注册的进程内处理器。 |
 | 右键位置 | 文件夹、文件夹空白处、驱动器根目录默认可用；文件上是否出现取决于命令的 `scopes` 和 `extensions`。默认配置只在 `.ps1` 文件上显示文件命令。 |
 | 多选 | 支持；命令需要声明 `multiple` 作用域（示例中的「复制路径」支持多选）。 |
 | 管理员权限 | 安装、证书更新和卸载时的证书清理需要一次 UAC；日常菜单以当前用户权限运行，`elevated: true` 的命令会单独触发 UAC。 |
@@ -73,7 +73,7 @@ QuickTools 是一个由配置驱动的 Windows 11 资源管理器右键菜单扩
 
 ### 功能边界
 
-- **不支持分组或嵌套子菜单**：Windows 11 现代右键菜单的结构是「根命令 + 一层子命令」，`IExplorerCommand::EnumSubCommands` 只对根命令生效；子命令再实现它也不会被渲染，把 QuickTools 放进「应用扩展」子菜单同样只有两层，现代菜单也不渲染自定义分隔线。QuickTools 曾尝试把相同 `group` 的命令折叠成一个可点击项，点击后由自己绘制仿 Win11 的弹出菜单；但自绘弹层无法获得系统菜单的键盘焦点、无障碍和输入处理，实际交互体验明显不如原生菜单，因此该功能已移除。现在配置中的 `group` 会被当作未知字段忽略并在日志中警告；需要组织相近命令时，请使用 `title` 前缀（如「Git：提交」）和 `order` 排序。
+- **不支持分组或嵌套子菜单**：Windows 11 现代右键菜单的结构是「根命令 + 一层子命令」，`IExplorerCommand::EnumSubCommands` 只对根命令生效；子命令再实现它也不会被渲染，把 QuickTools 放进「应用扩展」子菜单同样只有两层，现代菜单也不渲染自定义分隔线。Windows 10 的经典菜单虽然允许嵌套，但为了让 Windows 10 和 Windows 11 的菜单结构保持一致，本项目同样保持一层平铺。QuickTools 曾尝试把相同 `group` 的命令折叠成一个可点击项，点击后由自己绘制仿 Win11 的弹出菜单；但自绘弹层无法获得系统菜单的键盘焦点、无障碍和输入处理，实际交互体验明显不如原生菜单，因此该功能已移除。现在配置中的 `group` 会被当作未知字段忽略并在日志中警告；需要组织相近命令时，请使用 `title` 前缀（如「Git：提交」）和 `order` 排序。
 - Windows 11 按 MSIX 包分组，无法把同一个包里的某一条命令单独提升为一级菜单项；需要独立一级项时必须拆成另一个 MSIX 包。
 - 配置和脚本只保存在本机当前用户目录，不提供云同步；多机使用请自行复制配置。
 - QuickTools 只负责菜单入口和命令执行，不替代文件管理器、启动器或热键工具。
@@ -104,9 +104,17 @@ QuickTools 是一个由配置驱动的 Windows 11 资源管理器右键菜单扩
 
 ## 原理与架构
 
-这是 **带包标识的 MSIX + 原生 COM `IExplorerCommand` 扩展**，而不是传统的 HKCU 注册表 verb。Windows 11 的新版右键菜单只认可具有包标识的扩展。
+这是 **带包标识的 MSIX + 原生 COM `IExplorerCommand` 扩展**，而不是传统的 HKCU 注册表 verb。Windows 11 的新版右键菜单只认可具有包标识的扩展；Windows 10 和 Windows 11 的经典菜单则由同一个包扩展注册。
 
-Windows 11 25H2/26H2 默认把应用扩展收进“应用扩展”子菜单。本项目只使用**一个 MSIX 包、一个顶层 `IExplorerCommand`**，安装脚本把它标记为“显示在主菜单”，因此右键菜单一级直接出现“快捷工具”；所有命令都是它的子命令。
+Windows 11 25H2/26H2 默认把应用扩展收进“应用扩展”子菜单。本项目只使用**一个 MSIX 包、一个顶层 `IExplorerCommand`**，安装脚本在 Windows 11 上把它标记为“显示在主菜单”，因此右键菜单一级直接出现“快捷工具”；所有命令都是它的子命令。Windows 10 没有这个设置，经典菜单会直接显示“快捷工具”。
+
+Windows 11 的“显示更多选项”经典菜单不会显示包注册的 `*`（文件）入口，所以安装脚本在 Windows 11 上还会补充一个**只用于文件**的经典菜单处理器：
+
+- 把 `QuickToolsShell.dll`、`QuickToolsLauncher.exe` 和图标复制到 `%LOCALAPPDATA%\QuickTools\classic\<版本-时间戳-PID>`；
+- 在 `HKCU\Software\Classes\CLSID\{F528BCBC-AA6B-4D86-87D2-3F9F65A6C70A}` 注册一个按用户安装的进程内 COM 类；
+- 在 `HKCU\Software\Classes\*\shell\QuickToolsClassic` 写入 `ExplorerCommandHandler`，只补文件右键菜单。
+
+这个处理器复用同一套 `IExplorerCommand` 命令树，但 `Invoke` 仍把动作交给 `QuickToolsLauncher.exe`，不会在 `explorer.exe` 里执行长任务。Windows 10 的经典菜单直接使用包注册，不需要这个副本；如果 Windows 10 上遇到文件菜单缺失，可以用 `install.ps1 -ClassicFileHandler` 强制启用同一处理器进行排查。
 
 Windows 11 按包分组，无法把同一个包里的某一条命令单独提升为一级。要保持一个包，命令就只能放在“快捷工具”子菜单内；若要做成独立一级项，必须拆成第二个包。本项目采用单包结构。
 
@@ -146,7 +154,8 @@ quick-tools/
   `requiresPath` 过滤返回 `ECS_ENABLED` / `ECS_HIDDEN`，所以同一个子菜单可以安全地出现在多种右键位置；
   根菜单只在至少有一条命令适用时出现。Windows 11 现代菜单只支持一层子命令，Microsoft
   也明确说明子命令不能再有子命令；把 QuickTools 放进「应用扩展」子菜单同样不会有第三层
-  可用菜单，现代菜单也不渲染 `ECF_SEPARATORBEFORE` / `ECF_SEPARATORAFTER`。因此本项目
+  可用菜单，现代菜单也不渲染 `ECF_SEPARATORBEFORE` / `ECF_SEPARATORAFTER`。Windows 10
+  经典菜单虽然允许嵌套，但本项目同样保持一层，避免两套菜单行为不一致。因此本项目
   不提供 `group` 分组或嵌套子菜单；曾尝试过的自绘弹出菜单方案因为无法达到原生菜单的
   交互体验已被移除（原因见“功能边界”）。
 - 配置按修改时间和大小缓存；同一次菜单枚举中复用配置与选中项路径解析结果，避免重复 IO。
@@ -160,10 +169,10 @@ quick-tools/
   菜单仍使用缓存。修改 `icon` 配置后会生成新的缓存。首次使用时就找不到源文件时回退到
   QuickTools 图标。旧缓存每天最多清理一次，清理只在枚举子菜单时检查，不会在每次
   `GetIcon` 中执行。
-- 安装脚本会写入 Windows 11 26H2 的逐扩展主菜单偏好
+- 安装脚本会在 Windows 11 上写入 25H2/26H2 的逐扩展主菜单偏好
   （`HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\ContextMenu\Preferences\extensions\<包族名>\Enabled=1`）；
   仅在值不存在时写入，之后用户在“设置 → 个性化 → 上下文菜单”里的选择优先。
-  旧版 Windows 会忽略这个键。
+  Windows 10 没有这个设置，安装脚本会跳过。
 - `quicktools-core` 不依赖 COM，便于单元测试，也被 launcher 直接复用；脚本的 UI
   操作通过 `Host` trait 由 shell-ext 注入 Explorer 能力，launcher 使用无窗口的
   `HeadlessHost`。
@@ -172,7 +181,7 @@ quick-tools/
 
 以下仅用于从源码构建或打包；直接使用 Release 安装包不需要这些工具。
 
-- Windows 11 x64（开发与验证环境为 26H2；MSIX 清单最低支持 21H2）
+- Windows 10 2004+ 或 Windows 11 x64（开发与验证环境为 Windows 11 26H2；MSIX 清单最低支持 Windows 10 2004 / Windows 11 21H2）
 - Rust 1.100+（`rust-toolchain.toml` 固定为 1.100.1）
 - Windows SDK（提供 `makeappx.exe`、`signtool.exe`）
 - PowerShell 7
@@ -456,9 +465,12 @@ UAC 被取消、目标不是文件夹、脚本超时、启动程序失败等都�
 
 或从安装包解压目录双击 `uninstall.cmd`。
 
-默认会卸载 QuickTools 包、清理主菜单显示偏好，并从当前用户和本机 `TrustedPeople`
+默认会卸载 QuickTools 包、清理主菜单显示偏好和 Windows 11 经典菜单文件处理器（
+`%LOCALAPPDATA%\QuickTools\classic` 与对应注册表项），并从当前用户和本机 `TrustedPeople`
 中移除**所有历史 QuickTools 发布证书**。本机证书的清理会合并为**一次 UAC**，不会因为
-更新过多次而连续弹窗；命令配置与日志会保留。
+更新过多次而连续弹窗；命令配置与日志会保留。如果经典菜单处理器正被资源管理器加载，
+无法立即删除的文件副本会在下次登录时通过 HKCU `RunOnce` 自动清理。安装和卸载脚本
+也会用同样的方式清理之前版本遗留的旧副本。
 
 如需保留证书，例如稍后重新安装：
 
@@ -478,12 +490,13 @@ UAC 被取消、目标不是文件夹、脚本超时、启动程序失败等都�
    Get-AppxPackage -Name Wumian.QuickTools
    ```
 2. 重启资源管理器或重新登录；
-3. 确认使用的是 Windows 11 新版右键菜单（不是“显示更多选项”里的经典菜单）；
-4. 查看 `%LOCALAPPDATA%\QuickTools\logs\shell.log` 是否有加载记录。
+3. Windows 10：确认打开的是经典右键菜单；Windows 11：确认查看的是新版右键菜单或“显示更多选项”经典菜单（两种菜单都应出现）；
+4. Windows 11 的经典菜单文件项依赖按用户安装的处理器：确认 `%LOCALAPPDATA%\QuickTools\classic` 存在，且 `HKCU\Software\Classes\*\shell\QuickToolsClassic` 的 `ExplorerCommandHandler` 为 `{F528BCBC-AA6B-4D86-87D2-3F9F65A6C70A}`；缺失时重新运行 `install.ps1`；
+5. 查看 `%LOCALAPPDATA%\QuickTools\logs\shell.log` 是否有加载记录。
 
 **“快捷工具”仍出现在“应用扩展”里，没有到一级菜单**
 
-Windows 11 25H2/26H2 默认把应用扩展收进子菜单。安装脚本会把 QuickTools 设为显示在主菜单；
+仅适用于 Windows 11 25H2/26H2。Windows 11 默认把应用扩展收进子菜单，安装脚本会把 QuickTools 设为显示在主菜单；
 如果之前手动关过，请在“设置 → 个性化 → 上下文菜单 → 应用扩展”（`ms-settings:personalization-contextmenu`）
 中打开 QuickTools。也可以检查：
 
@@ -509,8 +522,7 @@ Windows 11 26H2 按包分组，一个包里有多条命令时无法只把其中�
 
 **支持 Windows 10、ARM64 或经典右键菜单吗？**
 
-不支持 Windows 10；当前只提供 x64 安装包，ARM64 设备未验证；菜单只出现在 Windows 11
-新版右键菜单中，不会出现在“显示更多选项”的经典菜单里。详见“系统要求与兼容性”。
+支持 Windows 10 2004（19041）及以上 x64 客户端；Windows 10 和 Windows 11 的“显示更多选项”经典菜单都能使用，Windows 11 还支持新版右键菜单。当前只提供 x64 安装包，ARM64 设备未验证。详见“系统要求与兼容性”。
 
 **需要一直运行 QuickTools 或联网吗？**
 
@@ -573,7 +585,11 @@ inline 默认 2 秒、最大 10 秒。把耗时命令移到 `background` 模式�
 
 ## 安全说明
 
-- MSIX 使用自签名证书，这是 Windows 11 侧载带包标识扩展的必要条件。安装脚本会从 MSIX
+- Windows 11 的经典菜单文件处理器会把 `QuickToolsShell.dll` 复制到当前用户目录
+  `%LOCALAPPDATA%\QuickTools\classic`，并在 `HKCU\Software\Classes` 下注册进程内 COM 类。
+  它只负责枚举菜单，实际命令仍由 `QuickToolsLauncher.exe` 在独立进程中执行；卸载脚本会
+  清理该副本和注册表项。
+- MSIX 使用自签名证书，这是 Windows 10/11 侧载带包标识扩展的必要条件。安装脚本会从 MSIX
   签名读取证书，校验主体为 `CN=Wumian QuickTools`、用途包含代码签名、未过期，并与安装包
   内的 `QuickTools.cer` 一致，然后在需要时请求一次 UAC 把它加入
   `LocalMachine\TrustedPeople`。只信任这一张叶子证书，不是根 CA。

@@ -1,6 +1,7 @@
 ﻿param(
     [string]$PackagePath,
-    [switch]$RestartExplorer
+    [switch]$RestartExplorer,
+    [switch]$ClassicFileHandler
 )
 
 $ErrorActionPreference = "Stop"
@@ -9,6 +10,133 @@ $configDir = Join-Path $env:LOCALAPPDATA "QuickTools"
 $configPath = Join-Path $configDir "commands.json"
 $certificateStatePath = Join-Path $configDir "certificate.txt"
 $preferenceRoot = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\ContextMenu\Preferences\extensions"
+
+# Windows 10 2004（19041）开始默认允许侧载带包标识的应用；更早的版本需要
+# 单独处理旁加载策略，不在本项目的支持范围内。Windows 11 的版本号从 22000 开始。
+# 用注册表里的 CurrentBuildNumber，避免 Windows PowerShell 5.1 的 OSVersion
+# 兼容性清单导致版本号被报告为旧值。
+try {
+    $osBuild = [int](Get-ItemPropertyValue "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion" -Name CurrentBuildNumber -ErrorAction Stop)
+}
+catch {
+    $osBuild = [Environment]::OSVersion.Version.Build
+}
+$isWindows11 = $osBuild -ge 22000
+if ($osBuild -lt 19041) {
+    throw "QuickTools 需要 Windows 10 2004（内部版本 19041）或更高版本。当前系统内部版本：$osBuild。"
+}
+
+# 经典菜单文件入口使用的进程内 CLSID，必须与 crates/shell-ext/src/lib.rs 中的
+# CLSID_CLASSIC 一致。
+$classicClsid = "{F528BCBC-AA6B-4D86-87D2-3F9F65A6C70A}"
+
+# Explorer 会一直加载已使用的经典菜单 DLL，直到它重启或用户重新登录。
+# 删除失败的目录通过 HKCU RunOnce 在下次登录时清理，避免在用户目录里留下副本。
+function Register-QuickToolsClassicCleanup {
+    param([string[]]$Directories)
+
+    try {
+        $runOnce = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey("Software\Microsoft\Windows\CurrentVersion\RunOnce")
+        if (-not $runOnce) {
+            return
+        }
+        try {
+            for ($i = 0; $i -lt $Directories.Count; $i++) {
+                $name = "QuickToolsClassicCleanup$($i + 1)"
+                $runOnce.SetValue($name, "cmd.exe /d /c rmdir /s /q `"$($Directories[$i])`"")
+            }
+        }
+        finally {
+            $runOnce.Close()
+        }
+    }
+    catch {
+        Write-Warning "未能安排旧经典菜单处理器的自动清理：$($_.Exception.Message)"
+    }
+}
+
+function Install-QuickToolsClassicFileHandler {
+    param(
+        [Parameter(Mandatory = $true)][string]$InstallLocation,
+        [Parameter(Mandatory = $true)][string]$Version
+    )
+
+    # 每次安装使用带时间戳的目录，避免覆盖 explorer.exe 已加载的旧 DLL。
+    # 旧目录会在下一次安装或卸载时清理。
+    $classicRoot = Join-Path $configDir "classic"
+    $classicDir = Join-Path $classicRoot ("{0}-{1}-{2}" -f $Version, (Get-Date -Format "yyyyMMddHHmmss"), $PID)
+    $assetsDir = Join-Path $classicDir "Assets"
+    New-Item -ItemType Directory -Force -Path $assetsDir | Out-Null
+
+    $sourceDll = Join-Path $InstallLocation "QuickToolsShell.dll"
+    $sourceLauncher = Join-Path $InstallLocation "QuickToolsLauncher.exe"
+    $sourceIcon = Join-Path $InstallLocation "Assets\QuickTools.ico"
+    foreach ($source in @($sourceDll, $sourceLauncher, $sourceIcon)) {
+        if (-not (Test-Path $source)) {
+            throw "安装包缺少经典菜单所需文件：$source"
+        }
+    }
+
+    Copy-Item $sourceDll $classicDir -Force
+    Copy-Item $sourceLauncher $classicDir -Force
+    Copy-Item $sourceIcon $assetsDir -Force
+    $dllPath = Join-Path $classicDir "QuickToolsShell.dll"
+
+    $clsidPath = "Software\Classes\CLSID\$classicClsid"
+    $clsidKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($clsidPath)
+    if (-not $clsidKey) {
+        throw "无法创建经典菜单 CLSID 注册表项。"
+    }
+    try {
+        $clsidKey.SetValue("", "QuickTools Classic Menu Handler")
+    }
+    finally {
+        $clsidKey.Close()
+    }
+
+    $inprocKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey("$clsidPath\InprocServer32")
+    if (-not $inprocKey) {
+        throw "无法创建经典菜单 InprocServer32 注册表项。"
+    }
+    try {
+        $inprocKey.SetValue("", $dllPath)
+        $inprocKey.SetValue("ThreadingModel", "Apartment")
+    }
+    finally {
+        $inprocKey.Close()
+    }
+
+    $verbKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey("Software\Classes\*\shell\QuickToolsClassic")
+    if (-not $verbKey) {
+        throw "无法创建经典菜单文件动词注册表项。"
+    }
+    try {
+        $verbKey.SetValue("MUIVerb", "快捷工具")
+        $verbKey.SetValue("ExplorerCommandHandler", $classicClsid)
+    }
+    finally {
+        $verbKey.Close()
+    }
+
+    $lockedDirs = @()
+    Get-ChildItem $classicRoot -Directory -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -ne $classicDir } |
+        ForEach-Object {
+            $dir = $_
+            try {
+                Remove-Item $dir.FullName -Recurse -Force -ErrorAction Stop
+            }
+            catch {
+                # 旧 DLL 可能仍被 explorer.exe 加载；安排到下次登录时删除。
+                $lockedDirs += $dir.FullName
+            }
+        }
+    if ($lockedDirs.Count -gt 0) {
+        Register-QuickToolsClassicCleanup -Directories $lockedDirs
+    }
+
+    Write-Host "已启用经典菜单文件入口：$dllPath"
+}
 
 $certificateHelper = Join-Path $scriptDir "certificate.ps1"
 if (-not (Test-Path $certificateHelper)) {
@@ -192,6 +320,9 @@ try {
         Write-Host ""
         Write-Host "安装失败：$message" -ForegroundColor Red
         Write-Host "请根据上面的错误处理；如果与证书有关，请允许 UAC 提示后重新运行本脚本。" -ForegroundColor Yellow
+        if (-not $isWindows11 -and $message -match '0x80073CFF|0x80073CF3|side.?load|旁加载|开发人员模式|开发者模式') {
+            Write-Host "Windows 10 提示旁加载被禁用时，请在「设置 > 更新和安全 > 开发者选项」中启用「旁加载应用」或「开发人员模式」，然后重新运行。" -ForegroundColor Yellow
+        }
         throw
     }
 
@@ -272,14 +403,33 @@ try {
 
     # Windows 11 25H2/26H2 默认把包扩展收进“应用扩展”。本包只有一个顶层命令，
     # 因此把逐扩展偏好设为显示在主菜单；仅在键不存在时写入，尊重用户之后的选择。
-    $key = Join-Path $preferenceRoot $package.PackageFamilyName
-    if (Test-Path $key) {
-        Write-Host "保留现有主菜单显示设置：$($package.PackageFamilyName)"
+    # Windows 10 使用经典右键菜单，没有这个“应用扩展”设置。
+    if ($isWindows11) {
+        $key = Join-Path $preferenceRoot $package.PackageFamilyName
+        if (Test-Path $key) {
+            Write-Host "保留现有主菜单显示设置：$($package.PackageFamilyName)"
+        }
+        else {
+            New-Item -Path $key -Force | Out-Null
+            New-ItemProperty -Path $key -Name Enabled -PropertyType DWord -Value 1 -Force | Out-Null
+            Write-Host "已启用主菜单显示：$($package.PackageFamilyName)"
+        }
     }
     else {
-        New-Item -Path $key -Force | Out-Null
-        New-ItemProperty -Path $key -Name Enabled -PropertyType DWord -Value 1 -Force | Out-Null
-        Write-Host "已启用主菜单显示：$($package.PackageFamilyName)"
+        Write-Host "Windows 10 使用经典右键菜单，无需配置「应用扩展」显示方式。"
+    }
+
+    # Windows 11 的经典菜单不会显示包注册的 `*`（文件）入口；注册一个按用户
+    # 安装的进程内 ExplorerCommandHandler 只补文件场景。Windows 10 的经典菜单
+    # 直接使用包注册，不需要这个副本；-ClassicFileHandler 可在 Windows 10 上
+    # 强制启用，便于排查。
+    if ($isWindows11 -or $ClassicFileHandler) {
+        try {
+            Install-QuickToolsClassicFileHandler -InstallLocation $package.InstallLocation -Version $package.Version
+        }
+        catch {
+            Write-Warning "经典菜单文件入口安装失败：$($_.Exception.Message)"
+        }
     }
 
     Write-Host ""
@@ -287,8 +437,14 @@ try {
     $packages | Select-Object Name, Version, PackageFullName, InstallLocation | Format-List
 
     Write-Host ""
-    Write-Host "在资源管理器中右键文件夹或文件夹空白处，打开一级「快捷工具」，其中第一项为「新建文件夹」。"
-    Write-Host "如菜单仍出现在「应用扩展」中，可在「设置 > 个性化 > 上下文菜单」中把 QuickTools 切到主菜单。"
+    if ($isWindows11) {
+        Write-Host "在资源管理器中右键文件夹或文件夹空白处，打开一级「快捷工具」，其中第一项为「新建文件夹」。"
+        Write-Host "如菜单仍出现在「应用扩展」中，可在「设置 > 个性化 > 上下文菜单」中把 QuickTools 切到主菜单。"
+    }
+    else {
+        Write-Host "在资源管理器中右键文件夹或文件夹空白处，在经典菜单中打开「快捷工具」，其中第一项为「新建文件夹」。"
+        Write-Host "Windows 10 没有「应用扩展」二级菜单，QuickTools 会直接出现在经典右键菜单中。"
+    }
     Write-Host "命令配置可在菜单打开前随时修改：$configPath"
 
     # 最后一步：首次安装或更新后，Explorer 会缓存旧 DLL，需要重启才能加载新菜单。

@@ -1,17 +1,22 @@
 ﻿QuickTools 安装说明
 
+系统要求：Windows 10 2004（内部版本 19041）及以上，或 Windows 11 21H2（22000）及以上，仅支持 x64。
+Windows 10 使用经典右键菜单；Windows 11 同时支持新版右键菜单和“显示更多选项”经典菜单。
+
 1. 解压本压缩包到任意目录。
 2. 双击 install.cmd。安装脚本会自动：
    - 从 MSIX 签名中读取并校验发布证书（主体、代码签名用途、与 QuickTools.cer 一致）；
    - 需要时弹一次 UAC，把证书导入本机 TrustedPeople；
    - 如果存在旧证书，在同一次提权中清理之前版本遗留的 QuickTools 发布证书；
-   - 安装 QuickTools MSIX；
+   - 安装 QuickTools MSIX；Windows 11 上还会把 QuickTools 设为显示在右键菜单一级；
+   - 在 Windows 11 上为“显示更多选项”经典菜单的文件项注册一个按用户的处理器
+     （复制 DLL 到 %LOCALAPPDATA%\QuickTools\classic，不需要管理员权限）；
    - 如果 %LOCALAPPDATA%\QuickTools\commands.json 不存在，写入默认示例配置；
      并把 commands.md 与 commands.schema.json 复制到配置目录。
 3. 同一张证书重复安装不会再次导入；CI 的每个新版本可能使用新证书，更新时会新增一张并在同一次 UAC 中清理旧证书。
 4. 安装完成后会询问是否立即重启资源管理器：输入 Y 立即重启；直接回车或输入 N 则不重启，
    命令窗口会自动关闭。也可以在 PowerShell 中运行 .\install.ps1 -RestartExplorer 自动重启。
-5. 卸载：双击 uninstall.cmd。默认会用一次 UAC 批量移除当前用户和本机 TrustedPeople 中的所有 QuickTools 发布证书，但保留命令配置与日志；如需保留证书，可在 PowerShell 中运行 .\uninstall.ps1 -KeepCertificate。
+5. 卸载：双击 uninstall.cmd。默认会用一次 UAC 批量移除当前用户和本机 TrustedPeople 中的所有 QuickTools 发布证书，同时清理 Windows 11 经典菜单文件处理器（用户目录副本与注册表项；副本被资源管理器占用时会安排到下次登录删除），但保留命令配置与日志；如需保留证书，可在 PowerShell 中运行 .\uninstall.ps1 -KeepCertificate。
    注意：从 Windows“设置 → 已安装的应用”卸载不会执行本脚本，证书会保留。
 
 文件说明：

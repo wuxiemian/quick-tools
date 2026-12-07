@@ -1206,7 +1206,8 @@ if !token.ok { throw "已取消"; }
 
 Windows 11 的现代右键菜单只支持「根命令 + 一层子命令」，子命令不能再包含子命令，即使把
 QuickTools 放进「应用扩展」也是如此；现代菜单也不渲染 `ECF_SEPARATORBEFORE` /
-`ECF_SEPARATORAFTER` 分隔线。因此 QuickTools **不支持 `group` 分组或嵌套子菜单**。配置里
+`ECF_SEPARATORAFTER` 分隔线。Windows 10 经典菜单虽然允许嵌套，但本项目同样保持一层，
+以保证 Windows 10 和 Windows 11 的菜单结构一致。因此 QuickTools **不支持 `group` 分组或嵌套子菜单**。配置里
 如果出现 `group`，会被当作无法识别的字段忽略并在日志中给出警告。需要组织命令时，可以用
 `title` 前缀（如「Git：提交」）和 `order` 排序来区分。
 
@@ -1332,7 +1333,7 @@ QuickTools 放进「应用扩展」也是如此；现代菜单也不渲染 `ECF_
 | 菜单没有出现命令 | 检查 `scopes` 是否包含当前右键位置、`extensions` 是否匹配文件扩展名、`requiresProgram` / `requiresEnv` / `requiresPath` 是否满足；运行 `--check-config` 或 `--list` 查看实际加载结果。 |
 | `.ps1` 文件没有 pwsh 命令 | 确认 `scopes` 包含 `file`、`extensions` 包含 `ps1`。多选时还需要 `scopes` 包含 `multiple`，并且所有选中项都匹配扩展名。 |
 | 图标显示为默认图标 | 运行 `--check-icons` 查看无法解析的图标来源；图标首次解析成功后会缓存，修改 `icon` 后缓存会自动失效。 |
-| 配置了 `group` 但没有分组 | Windows 11 现代右键菜单只支持一层子命令，不支持分组/嵌套子菜单；`group` 已被移除，出现时会被忽略并记录警告。请改用 `title` 前缀和 `order` 组织命令。 |
+| 配置了 `group` 但没有分组 | Windows 11 现代右键菜单只支持一层子命令（Windows 10/11 经典菜单也保持一层），不支持分组/嵌套子菜单；`group` 已被移除，出现时会被忽略并记录警告。请改用 `title` 前缀和 `order` 组织命令。 |
 | 修改配置不生效 | QuickTools 每次打开菜单重新读取配置；确认编辑的是 `%LOCALAPPDATA%\QuickTools\commands.json`。 |
 | JSON 报错 | 菜单会回退到内置默认配置，并写警告日志；运行 `--check-config` 查看具体位置。 |
 | 脚本语法错误 | 运行 `--check-config`；脚本文件路径相对于配置目录。 |

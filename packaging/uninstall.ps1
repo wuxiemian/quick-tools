@@ -9,6 +9,74 @@ $configDir = Join-Path $env:LOCALAPPDATA "QuickTools"
 $certificateStatePath = Join-Path $configDir "certificate.txt"
 $preferenceRoot = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\ContextMenu\Preferences\extensions"
 
+# 与 install.ps1 / crates/shell-ext/src/lib.rs 中的 CLSID_CLASSIC 保持一致。
+$classicClsid = "{F528BCBC-AA6B-4D86-87D2-3F9F65A6C70A}"
+
+# Explorer 会一直加载已使用的经典菜单 DLL，直到它重启或用户重新登录。
+# 删除失败的目录通过 HKCU RunOnce 在下次登录时清理，避免在用户目录里留下副本。
+function Register-QuickToolsClassicCleanup {
+    param([string[]]$Directories)
+
+    try {
+        $runOnce = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey("Software\Microsoft\Windows\CurrentVersion\RunOnce")
+        if (-not $runOnce) {
+            return
+        }
+        try {
+            for ($i = 0; $i -lt $Directories.Count; $i++) {
+                $name = "QuickToolsClassicCleanup$($i + 1)"
+                $runOnce.SetValue($name, "cmd.exe /d /c rmdir /s /q `"$($Directories[$i])`"")
+            }
+        }
+        finally {
+            $runOnce.Close()
+        }
+    }
+    catch {
+        Write-Warning "未能安排经典菜单处理器的自动清理：$($_.Exception.Message)"
+    }
+}
+
+function Remove-QuickToolsClassicFileHandler {
+    $removed = $false
+    foreach ($path in @("Software\Classes\*\shell\QuickToolsClassic", "Software\Classes\CLSID\$classicClsid")) {
+        $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($path)
+        if (-not $key) {
+            continue
+        }
+        $key.Close()
+        try {
+            [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($path, $false)
+            $removed = $true
+        }
+        catch {
+            Write-Warning "未能清理经典菜单注册表项 $path：$($_.Exception.Message)"
+        }
+    }
+
+    $classicRoot = Join-Path $configDir "classic"
+    if (Test-Path $classicRoot) {
+        try {
+            Remove-Item $classicRoot -Recurse -Force -ErrorAction Stop
+            $removed = $true
+        }
+        catch {
+            $pendingDirs = @(Get-ChildItem $classicRoot -Directory -ErrorAction SilentlyContinue |
+                ForEach-Object { $_.FullName })
+            if ($pendingDirs.Count -eq 0) {
+                $pendingDirs = @($classicRoot)
+            }
+            Register-QuickToolsClassicCleanup -Directories $pendingDirs
+            Write-Host "经典菜单处理器正被资源管理器占用，将在下次登录时自动删除。"
+            Write-Warning "未能立即删除经典菜单处理器：$($_.Exception.Message)"
+        }
+    }
+
+    if ($removed) {
+        Write-Host "已清理经典菜单文件入口。"
+    }
+}
+
 $certificateHelper = Join-Path $scriptDir "certificate.ps1"
 if (-not (Test-Path $certificateHelper)) {
     throw "缺少证书辅助脚本：$certificateHelper"
@@ -17,6 +85,8 @@ if (-not (Test-Path $certificateHelper)) {
 
 $certOpsPath = Join-Path $scriptDir "cert-ops.ps1"
 $exitCode = 0
+
+Remove-QuickToolsClassicFileHandler
 
 $packages = @(Get-AppxPackage -Name "Wumian.QuickTools")
 if ($packages.Count -eq 0) {

@@ -56,6 +56,13 @@ use windows::Win32::UI::Shell::{
 /// Root CLSID. Must match `AppxManifest.xml`.
 const CLSID_ROOT: GUID = GUID::from_u128(0x05e764c3_0133_4a4c_b7b0_78667853d4bc);
 
+/// CLSID used by the optional classic-menu `ExplorerCommandHandler`
+/// registration for files. The Windows 11 classic menu does not surface the
+/// packaged `*` registration, so the installer can copy this DLL and register
+/// this CLSID as an in-process handler instead. The same command tree is used;
+/// only the invocation path differs. Must match `packaging/install.ps1`.
+const CLSID_CLASSIC: GUID = GUID::from_u128(0xf528bcbc_aa6b_4d86_87d2_3f9f65a6c70a);
+
 /// Stable identity for the root command (used by Explorer's canonical-name
 /// bookkeeping).
 const ROOT_CANONICAL_NAME: GUID = GUID::from_u128(0x6f3d9b52_7b1e_4c2a_9e61_3d0a5c8b4f17);
@@ -685,6 +692,7 @@ fn begin_rename(context: &CommandContext, path: &Path) -> std::result::Result<bo
 fn build_menu_commands(
     context: &Rc<CommandContext>,
     specs: Vec<Arc<CommandSpec>>,
+    classic: bool,
 ) -> Vec<IExplorerCommand> {
     // Windows 11 的现代右键菜单只支持「根命令 + 一层子命令」：子命令再实现
     // EnumSubCommands 也不会被渲染。因此这里保持一层平铺命令，不提供分组或
@@ -695,6 +703,7 @@ fn build_menu_commands(
             SubCommand {
                 context: context.clone(),
                 spec,
+                classic,
             }
             .into()
         })
@@ -702,7 +711,23 @@ fn build_menu_commands(
 }
 
 /// Runs a command that has already been checked against the invocation.
-fn invoke_command(context: &Rc<CommandContext>, spec: &Arc<CommandSpec>, invocation: &Invocation) {
+fn invoke_command(
+    context: &Rc<CommandContext>,
+    spec: &Arc<CommandSpec>,
+    invocation: &Invocation,
+    classic: bool,
+) {
+    // The classic handler is loaded in-process by explorer.exe. Always hand the
+    // action to QuickToolsLauncher.exe there, even for inline scripts, so a
+    // long-running script or dialog cannot block the shell UI thread. The file
+    // classic menu does not rely on ui.beginRename (the only API that needs the
+    // in-process Explorer host); if a user script calls it, the launcher opens
+    // the containing folder and starts rename in that window instead.
+    if classic {
+        invoke_external(spec, invocation);
+        return;
+    }
+
     match &spec.action {
         Action::Run { .. } => invoke_external(spec, invocation),
         Action::Script(script) => match script.mode {
@@ -738,12 +763,14 @@ fn invoke_external(spec: &Arc<CommandSpec>, invocation: &Invocation) {
 #[implement(IExplorerCommand, IObjectWithSite, Agile = false)]
 struct RootCommand {
     context: Rc<CommandContext>,
+    classic: bool,
 }
 
 impl RootCommand {
-    fn new() -> Self {
+    fn new(classic: bool) -> Self {
         Self {
             context: Rc::new(CommandContext::new()),
+            classic,
         }
     }
 }
@@ -804,7 +831,7 @@ impl IExplorerCommand_Impl for RootCommand_Impl {
         let specs: Vec<Arc<CommandSpec>> = config.commands.into_iter().map(Arc::new).collect();
         icons::cleanup_periodically(&specs);
 
-        let commands = build_menu_commands(&self.context, specs);
+        let commands = build_menu_commands(&self.context, specs, self.classic);
         let enumerator: IEnumExplorerCommand = CommandEnumerator {
             commands,
             index: Mutex::new(0),
@@ -829,6 +856,7 @@ impl IObjectWithSite_Impl for RootCommand_Impl {
 struct SubCommand {
     context: Rc<CommandContext>,
     spec: Arc<CommandSpec>,
+    classic: bool,
 }
 
 impl IExplorerCommand_Impl for SubCommand_Impl {
@@ -889,7 +917,7 @@ impl IExplorerCommand_Impl for SubCommand_Impl {
             ));
             return Ok(());
         }
-        invoke_command(&self.context, &self.spec, &invocation);
+        invoke_command(&self.context, &self.spec, &invocation, self.classic);
         Ok(())
     }
 
@@ -973,7 +1001,9 @@ impl IEnumExplorerCommand_Impl for CommandEnumerator_Impl {
 }
 
 #[implement(IClassFactory)]
-struct Factory;
+struct Factory {
+    classic: bool,
+}
 
 impl IClassFactory_Impl for Factory_Impl {
     fn CreateInstance(
@@ -991,7 +1021,7 @@ impl IClassFactory_Impl for Factory_Impl {
         unsafe {
             *ppvobject = std::ptr::null_mut();
         }
-        let object: windows::core::IUnknown = RootCommand::new().into();
+        let object: windows::core::IUnknown = RootCommand::new(self.classic).into();
         let hr = unsafe { object.query(riid, ppvobject) };
         hr.ok()
     }
@@ -1017,10 +1047,14 @@ pub unsafe extern "system" fn DllGetClassObject(
     unsafe {
         *ppv = std::ptr::null_mut();
     }
-    if unsafe { *rclsid } != CLSID_ROOT {
+    let classic = if unsafe { *rclsid } == CLSID_ROOT {
+        false
+    } else if unsafe { *rclsid } == CLSID_CLASSIC {
+        true
+    } else {
         return CLASS_E_CLASSNOTAVAILABLE;
-    }
-    let factory: IClassFactory = Factory.into();
+    };
+    let factory: IClassFactory = Factory { classic }.into();
     unsafe { factory.query(riid, ppv) }
 }
 
@@ -1162,6 +1196,27 @@ mod tests {
             canonical.sort_by_key(|guid| guid.to_u128());
             canonical.dedup();
             assert_eq!(canonical.len(), expected, "canonical names must be unique");
+        }
+    }
+
+    #[test]
+    fn classic_clsid_is_accepted() {
+        unsafe {
+            test_config_dir();
+            let command = create_command(CLSID_CLASSIC);
+            let title = take_string(
+                command
+                    .GetTitle(None::<&IShellItemArray>)
+                    .expect("classic root title"),
+            );
+            assert_eq!(title, "快捷工具");
+            let flags = command.GetFlags().expect("classic root flags");
+            assert_ne!(
+                flags & ECF_HASSUBCOMMANDS.0 as u32,
+                0,
+                "classic root must still expose a submenu"
+            );
+            assert!(command.EnumSubCommands().is_ok());
         }
     }
 
