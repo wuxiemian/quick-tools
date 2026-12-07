@@ -153,6 +153,36 @@
           "$ref": "#/definitions/stringList",
           "description": "只有当这些路径都存在时才显示命令；相对路径以配置目录为基准，支持 %VAR%。"
         },
+        "requiresShellVerb": {
+          "$ref": "#/definitions/stringList",
+          "description": "只有当这些 Shell 动词已注册在文件、文件夹、文件夹背景或驱动器的右键菜单中时才显示命令，例如 WeTypeFileTransfer。"
+        },
+        "requiresAny": {
+          "type": "array",
+          "description": "或条件组：每个对象内的条件需全部满足，对象之间满足任意一个即可；顶层的 requiresProgram 等条件仍须同时满足。",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "program": {
+                "$ref": "#/definitions/stringList",
+                "description": "这些程序必须都能通过 PATH/App Paths 找到。多个程序写在同一个对象里表示 AND。"
+              },
+              "env": {
+                "$ref": "#/definitions/stringList",
+                "description": "这些环境变量必须都存在。"
+              },
+              "path": {
+                "$ref": "#/definitions/stringList",
+                "description": "这些路径必须都存在；相对路径以配置目录为基准，支持 %VAR%。"
+              },
+              "shellVerb": {
+                "$ref": "#/definitions/stringList",
+                "description": "这些 Shell 动词必须已注册。"
+              }
+            }
+          }
+        },
         "action": { "$ref": "#/definitions/action" }
       }
     }

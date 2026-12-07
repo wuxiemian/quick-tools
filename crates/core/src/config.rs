@@ -56,22 +56,73 @@ pub struct CommandRequirements {
     pub programs: Vec<String>,
     pub environment: Vec<String>,
     pub paths: Vec<PathBuf>,
+    pub shell_verbs: Vec<String>,
+    /// OR alternatives. When non-empty, at least one group must match in
+    /// addition to the top-level conditions above, e.g. QQ or WeChat.
+    pub any: Vec<RequirementGroup>,
+}
+
+/// One `requiresAny` alternative. Conditions inside a group are AND-ed.
+#[derive(Clone, Debug, Default)]
+pub struct RequirementGroup {
+    pub programs: Vec<String>,
+    pub environment: Vec<String>,
+    pub paths: Vec<PathBuf>,
+    pub shell_verbs: Vec<String>,
+}
+
+impl RequirementGroup {
+    pub fn is_empty(&self) -> bool {
+        self.programs.is_empty()
+            && self.environment.is_empty()
+            && self.paths.is_empty()
+            && self.shell_verbs.is_empty()
+    }
+
+    pub fn satisfied(&self) -> bool {
+        conditions_satisfied(
+            &self.programs,
+            &self.environment,
+            &self.paths,
+            &self.shell_verbs,
+        )
+    }
+}
+
+fn conditions_satisfied(
+    programs: &[String],
+    environment: &[String],
+    paths: &[PathBuf],
+    shell_verbs: &[String],
+) -> bool {
+    programs
+        .iter()
+        .all(|program| crate::launch::which(program).is_some())
+        && environment
+            .iter()
+            .all(|name| std::env::var_os(name).is_some())
+        && paths.iter().all(|path| path.exists())
+        && shell_verbs
+            .iter()
+            .all(|verb| crate::platform::shell_verb_registered(verb))
 }
 
 impl CommandRequirements {
     pub fn is_empty(&self) -> bool {
-        self.programs.is_empty() && self.environment.is_empty() && self.paths.is_empty()
+        self.programs.is_empty()
+            && self.environment.is_empty()
+            && self.paths.is_empty()
+            && self.shell_verbs.is_empty()
+            && self.any.is_empty()
     }
 
     pub fn satisfied(&self) -> bool {
-        self.programs
-            .iter()
-            .all(|program| crate::launch::which(program).is_some())
-            && self
-                .environment
-                .iter()
-                .all(|name| std::env::var_os(name).is_some())
-            && self.paths.iter().all(|path| path.exists())
+        conditions_satisfied(
+            &self.programs,
+            &self.environment,
+            &self.paths,
+            &self.shell_verbs,
+        ) && (self.any.is_empty() || self.any.iter().any(RequirementGroup::satisfied))
     }
 }
 
@@ -327,6 +378,10 @@ struct ExternalCommand {
     requires_env: Option<Value>,
     #[serde(rename = "requiresPath", default)]
     requires_path: Option<Value>,
+    #[serde(rename = "requiresShellVerb", default)]
+    requires_shell_verb: Option<Value>,
+    #[serde(rename = "requiresAny", default)]
+    requires_any: Option<Value>,
     #[serde(default)]
     action: Option<Value>,
     #[serde(flatten, default)]
@@ -582,22 +637,25 @@ fn build_config(
                 &id,
                 &mut warnings,
             ),
-            paths: parse_string_list(
+            paths: parse_path_list(
                 external.requires_path.as_ref(),
                 "requiresPath",
                 &id,
+                config_dir,
                 &mut warnings,
-            )
-            .into_iter()
-            .map(|value| {
-                let expanded = PathBuf::from(crate::platform::expand_env(&value));
-                if expanded.is_absolute() {
-                    expanded
-                } else {
-                    config_dir.join(expanded)
-                }
-            })
-            .collect(),
+            ),
+            shell_verbs: parse_string_list(
+                external.requires_shell_verb.as_ref(),
+                "requiresShellVerb",
+                &id,
+                &mut warnings,
+            ),
+            any: parse_requirement_groups(
+                external.requires_any.as_ref(),
+                &id,
+                config_dir,
+                &mut warnings,
+            ),
         };
 
         let Some(action) = parse_action(
@@ -662,6 +720,96 @@ fn parse_string_list(
         }
     }
     values
+}
+
+/// Parses a string or string array of paths, expanding `%VAR%` and resolving
+/// relative paths against the config directory.
+fn parse_path_list(
+    value: Option<&Value>,
+    field: &str,
+    id: &str,
+    config_dir: &Path,
+    warnings: &mut Vec<String>,
+) -> Vec<PathBuf> {
+    parse_string_list(value, field, id, warnings)
+        .into_iter()
+        .map(|value| {
+            let expanded = PathBuf::from(crate::platform::expand_env(&value));
+            if expanded.is_absolute() {
+                expanded
+            } else {
+                config_dir.join(expanded)
+            }
+        })
+        .collect()
+}
+
+/// Parses `requiresAny`: an array of condition objects. Conditions inside one
+/// object are AND-ed; the objects themselves are OR alternatives.
+fn parse_requirement_groups(
+    value: Option<&Value>,
+    id: &str,
+    config_dir: &Path,
+    warnings: &mut Vec<String>,
+) -> Vec<RequirementGroup> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Vec::new();
+    };
+    let Some(items) = value.as_array() else {
+        warnings.push(format!("命令 {id} 的 requiresAny 必须是对象数组，已忽略"));
+        return Vec::new();
+    };
+    let mut groups = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        let Some(object) = item.as_object() else {
+            warnings.push(format!(
+                "命令 {id} 的 requiresAny[{index}] 必须是对象，已忽略该项"
+            ));
+            continue;
+        };
+        for key in object.keys() {
+            if !matches!(key.as_str(), "program" | "env" | "path" | "shellVerb") {
+                warnings.push(format!(
+                    "命令 {id} 的 requiresAny[{index}] 中有无法识别的字段：{key}，已忽略"
+                ));
+            }
+        }
+        let group = RequirementGroup {
+            programs: parse_string_list(
+                object.get("program"),
+                &format!("requiresAny[{index}].program"),
+                id,
+                warnings,
+            ),
+            environment: parse_string_list(
+                object.get("env"),
+                &format!("requiresAny[{index}].env"),
+                id,
+                warnings,
+            ),
+            paths: parse_path_list(
+                object.get("path"),
+                &format!("requiresAny[{index}].path"),
+                id,
+                config_dir,
+                warnings,
+            ),
+            shell_verbs: parse_string_list(
+                object.get("shellVerb"),
+                &format!("requiresAny[{index}].shellVerb"),
+                id,
+                warnings,
+            ),
+        };
+        if group.is_empty() {
+            warnings.push(format!(
+                "命令 {id} 的 requiresAny[{index}] 没有有效条件，已忽略该项"
+            ));
+        } else {
+            groups.push(group);
+        }
+    }
+    groups
 }
 
 fn parse_extensions(value: Option<&Value>, id: &str, warnings: &mut Vec<String>) -> Vec<String> {
@@ -1062,6 +1210,124 @@ mod tests {
             }
             other => panic!("unexpected action: {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_command_requirements() {
+        let text = r#"{
+          "configVersion": 2,
+          "commands": [
+            {
+              "id": "gated",
+              "title": "Gated",
+              "requiresProgram": ["wt.exe", "pwsh.exe"],
+              "requiresEnv": "QUICKTOOLS_TEST_ENV",
+              "requiresPath": "%ProgramFiles%\\Tencent\\WeType",
+              "requiresShellVerb": "WeTypeFileTransfer",
+              "action": { "type": "run", "executable": "wt.exe" }
+            }
+          ]
+        }"#;
+        let parsed: ConfigFile = serde_json::from_str(text).expect("valid JSON");
+        let (_, _, commands, warnings, _) = build_config(parsed, Path::new("."));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(commands.len(), 1);
+
+        let requirements = &commands[0].requirements;
+        assert_eq!(requirements.programs, ["wt.exe", "pwsh.exe"]);
+        assert_eq!(requirements.environment, ["QUICKTOOLS_TEST_ENV"]);
+        assert_eq!(requirements.paths.len(), 1);
+        assert!(requirements.paths[0].ends_with(Path::new(r"Tencent\WeType")));
+        assert_eq!(requirements.shell_verbs, ["WeTypeFileTransfer"]);
+        assert!(!requirements.is_empty());
+    }
+
+    #[test]
+    fn parses_requires_any_groups() {
+        let text = r#"{
+          "configVersion": 2,
+          "commands": [
+            {
+              "id": "chat",
+              "title": "Chat",
+              "requiresProgram": "claude",
+              "requiresAny": [
+                { "program": ["qq.exe", "QQScLauncher.exe"] },
+                { "program": "Weixin.exe", "env": "QUICKTOOLS_TEST_ENV", "shellVerb": "WeTypeFileTransfer" },
+                { "path": "relative\\tool" }
+              ],
+              "action": { "type": "script", "source": ["system.log(\"hi\");"] }
+            }
+          ]
+        }"#;
+        let parsed: ConfigFile = serde_json::from_str(text).expect("valid JSON");
+        let (_, _, commands, warnings, _) = build_config(parsed, Path::new("."));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(commands.len(), 1);
+
+        let requirements = &commands[0].requirements;
+        assert_eq!(requirements.programs, ["claude"]);
+        assert_eq!(requirements.any.len(), 3);
+        assert_eq!(requirements.any[0].programs, ["qq.exe", "QQScLauncher.exe"]);
+        assert_eq!(requirements.any[1].environment, ["QUICKTOOLS_TEST_ENV"]);
+        assert_eq!(requirements.any[1].shell_verbs, ["WeTypeFileTransfer"]);
+        assert!(requirements.any[2].paths[0].ends_with(Path::new(r"relative\tool")));
+        assert!(!requirements.is_empty());
+    }
+
+    #[test]
+    fn requires_any_is_or_between_groups_with_and_inside() {
+        let text = r#"{
+          "configVersion": 2,
+          "commands": [
+            {
+              "id": "any-hit",
+              "title": "Any hit",
+              "requiresAny": [
+                { "shellVerb": "find" },
+                { "shellVerb": "quicktools-missing-verb-one" }
+              ],
+              "action": { "type": "script", "source": ["system.log(\"hi\");"] }
+            },
+            {
+              "id": "any-miss",
+              "title": "Any miss",
+              "requiresAny": [
+                { "shellVerb": "quicktools-missing-verb-one" },
+                { "shellVerb": "quicktools-missing-verb-two" }
+              ],
+              "action": { "type": "script", "source": ["system.log(\"hi\");"] }
+            },
+            {
+              "id": "base-miss",
+              "title": "Base miss",
+              "requiresProgram": "quicktools-missing-program",
+              "requiresAny": [{ "shellVerb": "find" }],
+              "action": { "type": "script", "source": ["system.log(\"hi\");"] }
+            },
+            {
+              "id": "inner-and-miss",
+              "title": "Inner and miss",
+              "requiresAny": [
+                { "shellVerb": "find", "env": "QUICKTOOLS_TEST_MISSING_ENV" }
+              ],
+              "action": { "type": "script", "source": ["system.log(\"hi\");"] }
+            }
+          ]
+        }"#;
+        let parsed: ConfigFile = serde_json::from_str(text).expect("valid JSON");
+        let (_, _, commands, warnings, _) = build_config(parsed, Path::new("."));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let command = |id: &str| {
+            commands
+                .iter()
+                .find(|command| command.id == id)
+                .expect("command")
+        };
+        assert!(command("any-hit").requirements.satisfied());
+        assert!(!command("any-miss").requirements.satisfied());
+        assert!(!command("base-miss").requirements.satisfied());
+        assert!(!command("inner-and-miss").requirements.satisfied());
     }
 
     #[test]

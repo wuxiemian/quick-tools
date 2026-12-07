@@ -49,6 +49,8 @@
 | `requiresProgram` | 字符串/字符串数组 | 否 | 运行条件：这些程序必须能在 PATH/App Paths 中找到，否则菜单中隐藏该命令。 |
 | `requiresEnv` | 字符串/字符串数组 | 否 | 运行条件：这些环境变量必须存在。 |
 | `requiresPath` | 字符串/字符串数组 | 否 | 运行条件：这些路径必须存在。支持 `%VAR%`；相对路径按 `commands.json` 所在目录解析。 |
+| `requiresShellVerb` | 字符串/字符串数组 | 否 | 运行条件：这些 Shell 动词必须已注册，检查 `*`、`AllFilesystemObjects`、`Directory`、`Directory\Background`、`Drive` 下的 `shell\<动词>`。 |
+| `requiresAny` | 对象数组 | 否 | 或条件组：每个对象可写 `program` / `env` / `path` / `shellVerb`，对象内需全部满足，对象之间满足任意一个即可；顶层 `requires*` 仍须同时满足。 |
 | `order` | 数字 | 否 | 越小越靠前，缺省 `100`。 |
 | `action` | 对象/字符串 | 是 | 动作定义，见下文。 |
 
@@ -1087,7 +1089,7 @@ QuickToolsLauncher.exe --version
 
 ### 6.11 用 pwsh 打开 .ps1
 
-`extensions` 让命令只对 `.ps1` 文件显示。`-NoExit` 保留窗口查看输出，`-ExecutionPolicy Bypass` 只对本次运行生效；文件右键时工作目录会自动设为脚本所在目录。
+`extensions` 让命令只对 `.ps1` 文件显示。`-NoExit` 保留窗口查看输出，`-ExecutionPolicy Bypass` 只对本次运行生效；文件右键时工作目录会自动设为脚本所在目录。`requiresProgram` 让没有安装 PowerShell 7 的机器直接隐藏该命令。
 
 ```json
 {
@@ -1096,6 +1098,7 @@ QuickToolsLauncher.exe --version
   "icon": "pwsh.exe",
   "scopes": ["file"],
   "extensions": ["ps1"],
+  "requiresProgram": "pwsh.exe",
   "order": 20,
   "action": {
     "type": "run",
@@ -1112,12 +1115,14 @@ QuickToolsLauncher.exe --version
 
 选中文件或文件夹后，把每个选中项交给微信输入法注册的 `WeTypeFileTransfer` Shell 动词。
 微信输入法会把它们汇总到同一个隔空传送窗口，不需要在 QuickTools 里写死微信输入法的安装路径。
+`requiresShellVerb` 直接检查该动词是否已注册，不依赖安装目录，卸载或更换版本后也能正确隐藏命令。
 
 ```json
 {
   "id": "wetype-transfer",
   "title": "使用微信输入法隔空传送",
   "scopes": ["file", "directory", "multiple"],
+  "requiresShellVerb": "WeTypeFileTransfer",
   "order": 35,
   "action": {
     "type": "script",
@@ -1133,7 +1138,7 @@ QuickToolsLauncher.exe --version
 }
 ```
 
-> Shell 动词由微信输入法安装或更新时自行注册；没有安装微信输入法时，该命令会执行失败并写入日志。
+> Shell 动词由微信输入法安装或更新时自行注册；默认配置用 `requiresShellVerb` 检查该注册，未安装或动词未注册时命令不会出现在菜单中。没有配置运行条件时，该命令会执行失败并写入日志。
 
 ### 6.13 输入项目名称并创建（输入框）
 
@@ -1201,8 +1206,33 @@ if !token.ok { throw "已取消"; }
 }
 ```
 
-`requiresProgram` / `requiresEnv` / `requiresPath` 不满足时，命令不会出现在菜单里；`--check-config`
+`requiresProgram` / `requiresEnv` / `requiresPath` / `requiresShellVerb` 不满足时，命令不会出现在菜单里；`--check-config`
 会给出提示。
+
+需要「安装任意一个即可」时（例如 QQ 或微信），使用 `requiresAny`。数组里每个对象是一组
+AND 条件，组与组之间是 OR；顶层 `requires*` 仍然要全部满足：
+
+```json
+{
+  "id": "send-to-chat",
+  "title": "发送到聊天工具",
+  "scopes": ["file", "directory"],
+  "requiresAny": [
+    { "program": "QQ.exe" },
+    { "program": "Weixin.exe" }
+  ],
+  "action": {
+    "type": "run",
+    "executable": "QQ.exe",
+    "arguments": ["{files}"]
+  }
+}
+```
+
+上面只要 `QQ.exe` 或 `Weixin.exe` 任一能在 PATH/App Paths 中找到，命令就会显示。
+每个组内也可以组合多个条件，例如 `{ "program": "Weixin.exe", "shellVerb": "WeTypeFileTransfer" }`
+要求两者同时满足。注意 `program` 数组在同一个组内仍是 AND：要表达多个程序的 OR，
+应写成多个对象。
 
 Windows 11 的现代右键菜单只支持「根命令 + 一层子命令」，子命令不能再包含子命令，即使把
 QuickTools 放进「应用扩展」也是如此；现代菜单也不渲染 `ECF_SEPARATORBEFORE` /
@@ -1330,7 +1360,7 @@ QuickTools 放进「应用扩展」也是如此；现代菜单也不渲染 `ECF_
 
 | 现象 | 处理 |
 | --- | --- |
-| 菜单没有出现命令 | 检查 `scopes` 是否包含当前右键位置、`extensions` 是否匹配文件扩展名、`requiresProgram` / `requiresEnv` / `requiresPath` 是否满足；运行 `--check-config` 或 `--list` 查看实际加载结果。 |
+| 菜单没有出现命令 | 检查 `scopes` 是否包含当前右键位置、`extensions` 是否匹配文件扩展名、`requiresProgram` / `requiresEnv` / `requiresPath` / `requiresShellVerb` / `requiresAny` 是否满足；运行 `--check-config` 或 `--list` 查看实际加载结果。 |
 | `.ps1` 文件没有 pwsh 命令 | 确认 `scopes` 包含 `file`、`extensions` 包含 `ps1`。多选时还需要 `scopes` 包含 `multiple`，并且所有选中项都匹配扩展名。 |
 | 图标显示为默认图标 | 运行 `--check-icons` 查看无法解析的图标来源；图标首次解析成功后会缓存，修改 `icon` 后缓存会自动失效。 |
 | 配置了 `group` 但没有分组 | Windows 11 现代右键菜单只支持一层子命令（Windows 10/11 经典菜单也保持一层），不支持分组/嵌套子菜单；`group` 已被移除，出现时会被忽略并记录警告。请改用 `title` 前缀和 `order` 组织命令。 |

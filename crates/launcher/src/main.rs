@@ -396,6 +396,13 @@ fn main() {
                             "programs": command.requirements.programs,
                             "environment": command.requirements.environment,
                             "paths": command.requirements.paths,
+                            "shellVerbs": command.requirements.shell_verbs,
+                            "any": command.requirements.any.iter().map(|group| json!({
+                                "programs": group.programs,
+                                "environment": group.environment,
+                                "paths": group.paths,
+                                "shellVerbs": group.shell_verbs,
+                            })).collect::<Vec<_>>(),
                         },
                         "action": action_json(command),
                     })

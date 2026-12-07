@@ -14,7 +14,7 @@ QuickTools 是一个由配置驱动的 Windows 资源管理器右键菜单扩展
 - **配置驱动，改完即生效**：每次打开菜单都会重新读取 `commands.json`（按修改时间和大小缓存），新增/删除/修改命令不需要重新打包或重启资源管理器。
 - **两种动作类型**：启动程序（`run`）和执行 Rhai 脚本（`script`）。可使用脚本实现复杂的功能。
 - **启动程序**：支持 PATH / App Paths 查找、绝对路径、参数占位符（`{path}`、`{file}`、`{fileName}`、`{stem}`、`{extension}`、`{count}`、`{files}` 等）；多选时 `{files}` 可作为独立参数传给程序；`elevated: true` 通过 UAC 提权并自动合成系统盾牌，`errorUi: "dialog"` 可在启动失败时弹窗。
-- **按位置、文件类型和运行条件显示**：`scopes` 支持 `directory`、`background`、`drive`、`file`、`multiple`；`extensions` 可按扩展名过滤（多选时要求每个文件都匹配）；`requiresProgram` / `requiresEnv` / `requiresPath` 可让命令只在满足条件时出现。受 Windows 11 现代菜单限制（经典菜单也保持一层平铺），不支持分组或嵌套子菜单（见下方“功能边界”）。
+- **按位置、文件类型和运行条件显示**：`scopes` 支持 `directory`、`background`、`drive`、`file`、`multiple`；`extensions` 可按扩展名过滤（多选时要求每个文件都匹配）；`requiresProgram` / `requiresEnv` / `requiresPath` / `requiresShellVerb` 可让命令只在满足条件时出现。受 Windows 11 现代菜单限制（经典菜单也保持一层平铺），不支持分组或嵌套子菜单（见下方“功能边界”）。
 - **Rhai 脚本**：提供 `system`、`fs`、`proc`、`ui` 四组内置对象，可读写文本/二进制文件（支持 UTF-8、UTF-16、ANSI 编码）、计算 SHA-256/SHA-512/MD5、遍历目录和通配符查找、解析/生成 JSON、复制/移动/删除/回收（支持冲突策略）、访问系统已知文件夹、启动进程并向 stdin 写入输入、提权、调用其他软件注册的 Shell 动词、读写剪贴板、文件/文件夹选择器、系统通知、自绘对话框、带取消按钮的进度窗口和独立线程加载窗口、在 Explorer 中选中项目；支持 inline / background 模式、超时、错误提示策略、脚本导入和命令参数。
 - **Explorer 深度集成**：`fs.newFolder` 创建目录后，`ui.beginRename` 可复用当前 Explorer 视图进入内联重命名；脚本还能选中、定位、刷新视图。
 - **可调试**：附带 `QuickToolsLauncher.exe`，支持 `--list [--json]`、`--check-config`、`--check-icons`、`--param`、`--open-config`、`--open-log` 和 `--dry-run`；运行日志写入 `%LOCALAPPDATA%\QuickTools\logs\shell.log`，并按大小自动轮转。
@@ -42,7 +42,7 @@ QuickTools 是一个由配置驱动的 Windows 资源管理器右键菜单扩展
 | 使用微信输入法隔空传送 | `proc.shellVerb` 调用微信输入法注册的 `WeTypeFileTransfer` Shell 动词，支持文件和文件夹、多选 | 微信输入法 |
 | 在此处打开 Claude | 在 Windows Terminal 中启动命令行工具 | Windows Terminal、Claude Code CLI（`claude`） |
 
-这些命令只是起点：不需要的可以删除，想用的程序可以照着改。没有安装某个外部程序时，只有对应的示例命令会失败并写入日志，不影响其他命令。完整的字段、脚本 API 和更多案例见 **[docs/commands.md](docs/commands.md)**。
+这些命令只是起点：不需要的可以删除，想用的程序可以照着改。默认配置已经为依赖外部程序的命令声明了 `requiresProgram` / `requiresShellVerb`：没有安装 Windows Terminal、PowerShell 7、微信输入法或 Claude Code CLI 时，对应命令会从菜单中隐藏，而不是点击后才报错，也不影响其他命令。完整的字段、脚本 API 和更多案例见 **[docs/commands.md](docs/commands.md)**。
 
 ## 界面示例
 
@@ -151,7 +151,7 @@ quick-tools/
   右键菜单，也不会因为托管扩展的系统 COM 代理（约 5 秒后自动退出）而被中断，UAC 提权提示和
   结果对话框可以一直保留到用户处理完。
 - 子命令的 `GetState` 根据作用域、`extensions` 和 `requiresProgram` / `requiresEnv` /
-  `requiresPath` 过滤返回 `ECS_ENABLED` / `ECS_HIDDEN`，所以同一个子菜单可以安全地出现在多种右键位置；
+  `requiresPath` / `requiresShellVerb` 过滤返回 `ECS_ENABLED` / `ECS_HIDDEN`，所以同一个子菜单可以安全地出现在多种右键位置；
   根菜单只在至少有一条命令适用时出现。Windows 11 现代菜单只支持一层子命令，Microsoft
   也明确说明子命令不能再有子命令；把 QuickTools 放进「应用扩展」子菜单同样不会有第三层
   可用菜单，现代菜单也不渲染 `ECF_SEPARATORBEFORE` / `ECF_SEPARATORAFTER`。Windows 10
@@ -344,7 +344,8 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 | `icon` | `可执行文件名`、`绝对路径` 或 `dll,索引`（如 `shell32.dll,3`）。为空时使用 QuickTools 自身图标。应用执行别名（如 Windows Terminal 的 `wt.exe`）会解析到真正的程序，显示其原生图标 |
 | `scopes` | `directory`、`background`、`drive`、`file`、`multiple`；缺省为前三个 |
 | `extensions` | 只对匹配扩展名的文件显示；多选时要求每个选中项都匹配 |
-| `requiresProgram` / `requiresEnv` / `requiresPath` | 运行条件；不满足时该命令从菜单中隐藏 |
+| `requiresProgram` / `requiresEnv` / `requiresPath` / `requiresShellVerb` | 运行条件；不满足时该命令从菜单中隐藏（`requiresShellVerb` 检查 `*`、`AllFilesystemObjects`、`Directory`、`Directory\Background`、`Drive` 下的 `shell\<动词>`）。这些条件之间是 AND |
+| `requiresAny` | 或条件组：数组中的对象可写 `program` / `env` / `path` / `shellVerb`，对象内部为 AND，对象之间满足一个即可；顶层 `requires*` 仍须全部满足 |
 | `order` | 排序，越小越靠前 |
 | `action` | `run` / `script`，见下方和完整手册 |
 
@@ -533,6 +534,20 @@ Windows 11 26H2 按包分组，一个包里有多条命令时无法只把其中�
 
 只影响对应的示例命令：该命令会执行失败并写入日志，其他命令不受影响。安装相应程序，
 或编辑/删除该示例命令即可。也可以给命令加上 `requiresProgram`，让它在程序不存在时直接从菜单隐藏。
+
+**需要「QQ 或微信装任意一个就显示」怎么写？**
+
+用 `requiresAny`：数组里每个对象是一组 AND 条件，组与组之间是 OR。例如：
+
+```json
+"requiresAny": [
+  { "program": "QQ.exe" },
+  { "program": "Weixin.exe" }
+]
+```
+
+顶层 `requiresProgram` 等条件如果同时写了，仍然要全部满足。注意不要把多个程序写进同一个
+`program` 数组，那表示它们必须同时存在；要 OR 就拆成多个对象。
 
 **更新时会重复安装证书吗？**
 

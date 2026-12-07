@@ -24,6 +24,7 @@
       "title": "在终端(管理员)中打开",
       "icon": "wt.exe",
       "scopes": ["directory", "background", "drive"],
+      "requiresProgram": "wt.exe",
       "action": {
         "type": "run",
         "executable": "wt.exe",
@@ -38,6 +39,7 @@
       "icon": "pwsh.exe",
       "scopes": ["file"],
       "extensions": ["ps1"],
+      "requiresProgram": "pwsh.exe",
       "action": {
         "type": "run",
         "executable": "pwsh.exe",
@@ -52,6 +54,7 @@
       "icon": "pwsh.exe",
       "scopes": ["file"],
       "extensions": ["ps1"],
+      "requiresProgram": "pwsh.exe",
       "action": {
         "type": "run",
         "executable": "pwsh.exe",
@@ -88,6 +91,7 @@
       "id": "wetype-transfer",
       "title": "使用微信输入法隔空传送",
       "scopes": ["file", "directory", "multiple"],
+      "requiresShellVerb": "WeTypeFileTransfer",
       "action": {
         "type": "script",
         "mode": "inline",
@@ -107,6 +111,7 @@
       "title": "在此处打开 Claude",
       "icon": "claude.exe",
       "scopes": ["directory", "background", "drive"],
+      "requiresProgram": ["wt.exe", "claude"],
       "action": {
         "type": "run",
         "executable": "wt.exe",

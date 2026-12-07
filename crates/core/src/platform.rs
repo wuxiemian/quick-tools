@@ -4,7 +4,9 @@ use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use windows::core::{BOOL, GUID, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE, HGLOBAL, HWND, POINT};
+use windows::Win32::Foundation::{
+    CloseHandle, GlobalFree, ERROR_SUCCESS, HANDLE, HGLOBAL, HWND, POINT,
+};
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
@@ -14,6 +16,9 @@ use windows::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
 };
 use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, HKEY, HKEY_CLASSES_ROOT, KEY_READ,
+};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
     DragQueryFileW, FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads,
@@ -751,6 +756,48 @@ pub fn resolve_path(base: Option<&Path>, path: &Path) -> PathBuf {
     }
 }
 
+/// Returns whether `verb` is registered as an Explorer shell verb for files,
+/// filesystem objects, folders, folder backgrounds or drives.
+///
+/// `HKEY_CLASSES_ROOT` is the merged per-user and machine view, so verbs that
+/// an application registered under `HKCU\Software\Classes` are found without
+/// elevation. This checks the common `shell\<verb>` locations only; it does not
+/// resolve associations for one specific file type.
+pub fn shell_verb_registered(verb: &str) -> bool {
+    const ROOTS: [&str; 5] = [
+        "*",
+        "AllFilesystemObjects",
+        "Directory",
+        "Directory\\Background",
+        "Drive",
+    ];
+    if verb.is_empty() {
+        return false;
+    }
+    ROOTS.iter().any(|root| {
+        let subkey = format!(r"{root}\shell\{verb}");
+        let subkey_w = wide(&subkey);
+        let mut key = HKEY::default();
+        let status = unsafe {
+            RegOpenKeyExW(
+                HKEY_CLASSES_ROOT,
+                PCWSTR(subkey_w.as_ptr()),
+                None,
+                KEY_READ,
+                &mut key,
+            )
+        };
+        if status == ERROR_SUCCESS {
+            unsafe {
+                let _ = RegCloseKey(key);
+            }
+            true
+        } else {
+            false
+        }
+    })
+}
+
 /// Closes a process handle when callers used `ShellExecuteEx`.
 pub fn close_handle(handle: HANDLE) {
     if !handle.is_invalid() {
@@ -794,5 +841,13 @@ mod tests {
             offset += expected.len();
         }
         assert_eq!(units[offset], 0);
+    }
+
+    #[test]
+    fn detects_registered_shell_verbs() {
+        // `find` is a built-in Windows verb for directories.
+        assert!(shell_verb_registered("find"));
+        assert!(!shell_verb_registered("QuickToolsMissingVerbForTest"));
+        assert!(!shell_verb_registered(""));
     }
 }
