@@ -52,6 +52,7 @@
 | `requiresShellVerb` | 字符串/字符串数组 | 否 | 运行条件：这些 Shell 动词必须已注册，检查 `*`、`AllFilesystemObjects`、`Directory`、`Directory\Background`、`Drive` 下的 `shell\<动词>`。 |
 | `requiresAny` | 对象数组 | 否 | 或条件组：每个对象可写 `program` / `env` / `path` / `shellVerb`，对象内需全部满足，对象之间满足任意一个即可；顶层 `requires*` 仍须同时满足。 |
 | `order` | 数字 | 否 | 越小越靠前，缺省 `100`。 |
+| `elevated` | 布尔 | 否 | 命令级提权标记。脚本命令调用 `proc.runElevated` 时设为 `true`，菜单图标会合成 UAC 盾牌；`run` 动作仍可在 `action` 内设置 `elevated`。 |
 | `action` | 对象/字符串 | 是 | 动作定义，见下文。 |
 
 未知字段不会导致整份配置失效：QuickTools 会写一条警告并忽略该字段（`action` 内部的未知字段同样如此）。可以运行 `--check-config` 查看警告。
@@ -952,19 +953,31 @@ dry-run 下所有 UI 操作只写日志：不弹窗、不打开窗口、不写�
 {
   "id": "admin-terminal",
   "title": "在此处打开管理员终端",
-  "icon": "wt.exe",
+  "icon": "cmd.exe",
+  "elevated": true,
   "order": 60,
   "action": {
     "type": "script",
     "mode": "inline",
     "source": [
-      "proc.runElevated(\"wt.exe\", [\"-d\", system.baseDir.path]);"
+      "let shell = \"cmd.exe\";",
+      "let args = [\"/K\"];",
+      "if proc.hasProgram(\"pwsh.exe\") {",
+      "    shell = \"pwsh.exe\";",
+      "    args = [\"-NoLogo\", \"-NoExit\"];",
+      "} else if proc.hasProgram(\"powershell.exe\") {",
+      "    shell = \"powershell.exe\";",
+      "    args = [\"-NoLogo\", \"-NoExit\"];",
+      "}",
+      "proc.runElevated(shell, args, #{ cwd: system.baseDir });"
     ]
   }
 }
 ```
 
-管理员命令由脚本调用 `proc.runElevated`，菜单图标不会自动加盾牌；可以自行指定带盾牌的图标。需要自动盾牌时，使用 `action.type: "run"` 且 `elevated: true`。
+脚本按 PowerShell 7 → Windows PowerShell 5.1 → cmd 的顺序选择可用终端，然后通过
+`proc.runElevated` 请求 UAC。命令级 `elevated: true` 让菜单图标合成 UAC 盾牌；
+`run` 动作也可以继续在 `action` 内用 `elevated: true` 自动加盾牌。
 
 ### 6.7 清理构建目录（带确认）
 

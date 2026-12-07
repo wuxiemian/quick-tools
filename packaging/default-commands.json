@@ -22,14 +22,26 @@
     {
       "id": "terminal-admin",
       "title": "在终端(管理员)中打开",
-      "icon": "wt.exe",
+      "icon": "cmd.exe",
       "scopes": ["directory", "background", "drive"],
-      "requiresProgram": "wt.exe",
+      "elevated": true,
       "action": {
-        "type": "run",
-        "executable": "wt.exe",
-        "arguments": ["-d", "{path}"],
-        "elevated": true
+        "type": "script",
+        "mode": "inline",
+        "timeoutMs": 2000,
+        "errorUi": "log",
+        "source": [
+          "let shell = \"cmd.exe\";",
+          "let args = [\"/K\"];",
+          "if proc.hasProgram(\"pwsh.exe\") {",
+          "    shell = \"pwsh.exe\";",
+          "    args = [\"-NoLogo\", \"-NoExit\"];",
+          "} else if proc.hasProgram(\"powershell.exe\") {",
+          "    shell = \"powershell.exe\";",
+          "    args = [\"-NoLogo\", \"-NoExit\"];",
+          "}",
+          "proc.runElevated(shell, args, #{ cwd: system.baseDir });"
+        ]
       },
       "order": 10
     },
@@ -111,12 +123,24 @@
       "title": "在此处打开 Claude",
       "icon": "claude.exe",
       "scopes": ["directory", "background", "drive"],
-      "requiresProgram": ["wt.exe", "claude"],
+      "requiresProgram": "claude",
       "action": {
-        "type": "run",
-        "executable": "wt.exe",
-        "arguments": ["-d", "{path}", "powershell.exe", "-NoExit", "-Command", "claude"],
-        "elevated": false
+        "type": "script",
+        "mode": "inline",
+        "timeoutMs": 2000,
+        "errorUi": "log",
+        "source": [
+          "let shell = \"cmd.exe\";",
+          "let args = [\"/K\", \"claude\"];",
+          "if proc.hasProgram(\"pwsh.exe\") {",
+          "    shell = \"pwsh.exe\";",
+          "    args = [\"-NoLogo\", \"-NoExit\", \"-Command\", \"claude\"];",
+          "} else if proc.hasProgram(\"powershell.exe\") {",
+          "    shell = \"powershell.exe\";",
+          "    args = [\"-NoLogo\", \"-NoExit\", \"-Command\", \"claude\"];",
+          "}",
+          "proc.run(shell, args, #{ cwd: system.baseDir, newConsole: true });"
+        ]
       },
       "order": 40
     }

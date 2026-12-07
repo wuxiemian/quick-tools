@@ -35,14 +35,14 @@ QuickTools 是一个由配置驱动的 Windows 资源管理器右键菜单扩展
 | 示例命令 | 演示的能力 | 外部依赖 |
 | --- | --- | --- |
 | 新建文件夹 | inline 脚本组合 `fs.newFolder` + `ui.beginRename`，创建后进入内联重命名 | 无 |
-| 在终端(管理员)中打开 | `run` + `{path}` 占位符 + `elevated`，图标自动加 UAC 盾牌 | Windows Terminal（`wt.exe`）、UAC |
+| 在终端(管理员)中打开 | inline 脚本按 PowerShell 7 → Windows PowerShell 5.1 → cmd 选择终端，并通过 `elevated` 自动加 UAC 盾牌 | UAC；终端使用系统现有组件 |
 | 使用 pwsh 打开 | `file` 作用域 + `extensions: ["ps1"]` 过滤 | PowerShell 7（`pwsh.exe`） |
 | 使用 pwsh (管理员) 打开 | 同上，并通过 UAC 提权 | PowerShell 7、UAC |
 | 复制路径(正斜杠) | inline Rhai 脚本、多选、剪贴板 | 无 |
 | 使用微信输入法隔空传送 | `proc.shellVerb` 调用微信输入法注册的 `WeTypeFileTransfer` Shell 动词，支持文件和文件夹、多选 | 微信输入法 |
-| 在此处打开 Claude | 在 Windows Terminal 中启动命令行工具 | Windows Terminal、Claude Code CLI（`claude`） |
+| 在此处打开 Claude | inline 脚本按 PowerShell 7 → Windows PowerShell 5.1 → cmd 的顺序选择可用终端并启动命令行工具 | Claude Code CLI（`claude`）；终端使用系统现有组件 |
 
-这些命令只是起点：不需要的可以删除，想用的程序可以照着改。默认配置已经为依赖外部程序的命令声明了 `requiresProgram` / `requiresShellVerb`：没有安装 Windows Terminal、PowerShell 7、微信输入法或 Claude Code CLI 时，对应命令会从菜单中隐藏，而不是点击后才报错，也不影响其他命令。完整的字段、脚本 API 和更多案例见 **[docs/commands.md](docs/commands.md)**。
+这些命令只是起点：不需要的可以删除，想用的程序可以照着改。默认配置已经为依赖外部程序的命令声明了 `requiresProgram` / `requiresShellVerb`：没有安装 PowerShell 7、微信输入法或 Claude Code CLI 时，对应命令会从菜单中隐藏，而不是点击后才报错，也不影响其他命令。完整的字段、脚本 API 和更多案例见 **[docs/commands.md](docs/commands.md)**。
 
 ## 界面示例
 
@@ -347,6 +347,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 | `requiresProgram` / `requiresEnv` / `requiresPath` / `requiresShellVerb` | 运行条件；不满足时该命令从菜单中隐藏（`requiresShellVerb` 检查 `*`、`AllFilesystemObjects`、`Directory`、`Directory\Background`、`Drive` 下的 `shell\<动词>`）。这些条件之间是 AND |
 | `requiresAny` | 或条件组：数组中的对象可写 `program` / `env` / `path` / `shellVerb`，对象内部为 AND，对象之间满足一个即可；顶层 `requires*` 仍须全部满足 |
 | `order` | 排序，越小越靠前 |
+| `elevated` | 命令级提权标记：脚本命令（如调用 `proc.runElevated`）设为 `true` 时，菜单图标会合成 UAC 盾牌；`run` 动作也可在 `action` 内设置 `elevated` |
 | `action` | `run` / `script`，见下方和完整手册 |
 
 ### `action` 类型
@@ -530,10 +531,12 @@ Windows 11 26H2 按包分组，一个包里有多条命令时无法只把其中�
 不需要。没有常驻服务或托盘程序，菜单打开时才加载扩展；扩展本身也不访问网络。
 示例中的 Claude 等外部程序是否联网，由它们自己决定。
 
-**没安装 Windows Terminal、PowerShell 7 或 Claude 会怎样？**
+**没安装 PowerShell 7、微信输入法或 Claude 会怎样？**
 
-只影响对应的示例命令：该命令会执行失败并写入日志，其他命令不受影响。安装相应程序，
-或编辑/删除该示例命令即可。也可以给命令加上 `requiresProgram`，让它在程序不存在时直接从菜单隐藏。
+只影响对应的示例命令：`requiresProgram` / `requiresShellVerb` 会让该命令从菜单中隐藏，
+其他命令不受影响。安装相应程序后重新打开菜单即可出现。终端命令会按 PowerShell 7 →
+Windows PowerShell 5.1 → cmd 自动回退，不依赖 Windows Terminal；没有安装 Claude Code CLI
+时，「在此处打开 Claude」才会隐藏。
 
 **需要「QQ 或微信装任意一个就显示」怎么写？**
 
@@ -586,9 +589,8 @@ inline 默认 2 秒、最大 10 秒。把耗时命令移到 `background` 模式�
 
 **点击“在终端(管理员)中打开”没有反应**
 
-查看日志。常见原因是取消了 UAC，或系统的 Windows Terminal 执行别名不可用。
-可以在配置里把该命令改成 `powershell.exe`，参数改为
-`["-NoExit", "-Command", "Set-Location -LiteralPath '{path}'"]` 作为备用方案。
+查看日志。常见原因是取消了 UAC。默认命令会按 PowerShell 7 → Windows PowerShell 5.1 →
+cmd 的顺序选择可用终端，不再依赖 Windows Terminal。
 
 **图标不显示或不正确**
 

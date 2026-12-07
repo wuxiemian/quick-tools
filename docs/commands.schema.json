@@ -141,6 +141,10 @@
           "type": "integer",
           "description": "升序排列，默认 100。"
         },
+        "elevated": {
+          "type": "boolean",
+          "description": "命令级提权标记：脚本命令调用 proc.runElevated 时设为 true，菜单图标会合成 UAC 盾牌；run 动作也可在 action 内设置 elevated。"
+        },
         "requiresProgram": {
           "$ref": "#/definitions/stringList",
           "description": "只有当这些程序都能通过 PATH/App Paths 找到时才显示命令。"

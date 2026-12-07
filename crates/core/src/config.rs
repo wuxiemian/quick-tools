@@ -218,6 +218,10 @@ pub struct CommandSpec {
     /// every file. For a multi-selection, every selected file must match.
     pub extensions: Vec<String>,
     pub order: i32,
+    /// Command-level elevation marker. Scripts that call `proc.runElevated`
+    /// can set this to make the menu show the UAC shield; `run` actions can
+    /// also set `elevated` inside the action itself.
+    pub elevated: bool,
     pub requirements: CommandRequirements,
     pub action: Action,
 }
@@ -261,7 +265,7 @@ impl CommandSpec {
     }
 
     pub fn is_elevated(&self) -> bool {
-        matches!(self.action, Action::Run { elevated: true, .. })
+        self.elevated || matches!(self.action, Action::Run { elevated: true, .. })
     }
 
     /// Title for the current selection, with placeholders expanded.
@@ -372,6 +376,8 @@ struct ExternalCommand {
     extensions: Option<Value>,
     #[serde(default)]
     order: Option<i32>,
+    #[serde(default)]
+    elevated: bool,
     #[serde(rename = "requiresProgram", default)]
     requires_program: Option<Value>,
     #[serde(rename = "requiresEnv", default)]
@@ -676,6 +682,7 @@ fn build_config(
             scopes,
             extensions,
             order: external.order.unwrap_or(100),
+            elevated: external.elevated,
             requirements,
             description: external.description.trim().to_owned(),
             action,
@@ -1328,6 +1335,39 @@ mod tests {
         assert!(!command("any-miss").requirements.satisfied());
         assert!(!command("base-miss").requirements.satisfied());
         assert!(!command("inner-and-miss").requirements.satisfied());
+    }
+
+    #[test]
+    fn command_level_elevated_marks_scripts() {
+        let text = r#"{
+          "configVersion": 2,
+          "commands": [
+            {
+              "id": "admin-script",
+              "title": "Admin script",
+              "elevated": true,
+              "action": { "type": "script", "source": ["system.log(\"hi\");"] }
+            },
+            {
+              "id": "plain-script",
+              "title": "Plain script",
+              "action": { "type": "script", "source": ["system.log(\"hi\");"] }
+            }
+          ]
+        }"#;
+        let parsed: ConfigFile = serde_json::from_str(text).expect("valid JSON");
+        let (_, _, commands, warnings, _) = build_config(parsed, Path::new("."));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let admin = commands
+            .iter()
+            .find(|command| command.id == "admin-script")
+            .expect("admin script");
+        let plain = commands
+            .iter()
+            .find(|command| command.id == "plain-script")
+            .expect("plain script");
+        assert!(admin.is_elevated());
+        assert!(!plain.is_elevated());
     }
 
     #[test]
