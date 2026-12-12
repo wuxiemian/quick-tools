@@ -1220,6 +1220,33 @@ mod tests {
     }
 
     #[test]
+    fn builtin_defaults_include_unlock() {
+        let parsed: ConfigFile = serde_json::from_str(DEFAULT_CONFIG)
+            .expect("built-in default-commands.json must be valid");
+        let (version, _, commands, warnings, _) = build_config(parsed, Path::new("."));
+        assert_eq!(version, 2);
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        let unlock = commands
+            .iter()
+            .find(|command| command.id == "unlock")
+            .expect("default config should contain the unlock command");
+        assert_eq!(unlock.title, "解除占用");
+        assert!(unlock.scopes.contains(&Scope::File));
+        assert!(unlock.scopes.contains(&Scope::Directory));
+        assert!(unlock.scopes.contains(&Scope::Multiple));
+        match &unlock.action {
+            Action::Script(spec) => {
+                assert_eq!(spec.mode, ScriptMode::Background);
+                assert_eq!(spec.timeout_ms, 120_000);
+                assert!(spec.source.contains("proc.fileLocks"));
+                assert!(spec.source.contains("proc.unlock"));
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+
+    #[test]
     fn parses_command_requirements() {
         let text = r#"{
           "configVersion": 2,

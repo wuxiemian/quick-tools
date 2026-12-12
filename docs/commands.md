@@ -612,6 +612,64 @@ proc.shellVerb("WeTypeFileTransfer", system.selected[0]);
 找不到动词或执行失败时脚本会报错。多个文件可以对每个路径分别调用；微信输入法会把它们
 汇总到同一个隔空传送窗口。
 
+#### 查找与解除占用
+
+```rhai
+let report = proc.fileLocks(system.selected);
+system.log("占用进程数：" + report.processes.len());
+
+let result = proc.unlock(system.selected, #{ includeExplorer: true });
+system.log("已结束：" + result.terminated.len());
+```
+
+`fileLocks` 和 `unlock` 使用 Windows 的 Restart Manager 找出正在使用目标文件的进程。
+参数可以是单个路径或路径数组，文件夹会递归展开为其中的文件（Restart Manager 只接受
+文件资源，不能直接查询文件夹）。`unlock` 会**强制结束**检测到的进程，因此未保存的数据
+可能丢失。
+
+`options` 字段：
+
+| 字段 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `includeExplorer` | bool | false | 是否允许结束 `explorer.exe`。结束资源管理器会关闭所有文件夹窗口，通常会自动重启。 |
+| `includeServices` | bool | false | 是否允许结束服务进程。默认跳过所有服务，避免误杀系统服务。 |
+| `protect` | string/array | 无 | 额外保护的进程或服务名（不区分大小写，可省略 `.exe`）。只能增加保护，不能移除内置保护。 |
+| `maxFiles` | i64 | 10000 | 文件夹最多展开多少个文件；超过后停止并返回 `truncated: true`。 |
+| `waitMs` | i64 | 800 | 结束进程后等待其退出并复查占用的毫秒数，最大 10000。 |
+
+`fileLocks` 返回 map：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `processes` | array | 占用进程列表，每项含 `pid`、`name`、`service`、`appType`、`restartable`。 |
+| `files` | i64 | 实际检查的文件数。 |
+| `truncated` | bool | 文件夹内文件过多，未全部检查。 |
+| `unchecked` | i64 | 无法读取占用信息的文件数（例如 `pagefile.sys`、受保护的系统文件）。 |
+
+`appType` 可能是 `application`、`otherWindow`、`service`、`explorer`、`console`、`critical`
+或 `unknown`。
+
+`unlock` 返回的 map 包含上面的字段，另外还有：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `dryRun` | bool | 是否为干跑（干跑只检测，不结束进程）。 |
+| `terminated` | array | 已成功结束的进程。 |
+| `skipped` | array | 因保护规则跳过的进程，额外含 `reason`。 |
+| `failed` | array | 结束失败的进程，额外含 `error`。 |
+| `remaining` | array | 操作后复查仍然存在的占用进程。 |
+| `ok` | bool | `remaining` 和 `failed` 都为空。 |
+
+安全规则：
+
+- 永远不会结束当前 QuickTools 进程、系统关键进程（如 `System`、`csrss`、`lsass`、`svchost`）
+  以及 Restart Manager 标记为 critical 的进程。
+- 结束进程前会核对进程启动时间，PID 被复用时不会误杀新进程。
+- 打开其他用户或管理员权限的进程需要相应权限；权限不足时该进程会出现在 `failed` 中。
+- 系统文件、分页文件等可能无法查询占用信息，会计入 `unchecked`；所有文件都无法查询时
+  `fileLocks` / `unlock` 会抛出错误。
+- 结束进程不会保存文档。交互命令应先列出进程并让用户确认，默认预设“解除占用”就是这样做的。
+
 ---
 
 ### 4.4 `ui`
@@ -811,6 +869,7 @@ dry-run 下所有 UI 操作只写日志：不弹窗、不打开窗口、不写�
 - 脚本失败不会自动回滚已经完成的操作（例如已经创建的文件夹、已经启动的进程）。
 - 错误会写入日志；`errorUi: "dialog"` 时会额外弹窗。Inline 脚本的错误对话框会阻塞菜单线程。
 - 干跑（`--dry-run`）只跳过写入、进程启动和 UI 操作；读取类操作仍会执行。
+- `proc.unlock` 会强制结束占用进程，可能丢失未保存的数据；默认保护资源管理器、服务进程和系统关键进程，详细规则见 4.3 节。
 
 ---
 
@@ -1367,6 +1426,54 @@ QuickTools 放进「应用扩展」也是如此；现代菜单也不渲染 `ECF_
 
 复制期间没有可用的百分比，加载窗口只显示动画和主标题；`ui.loadingDone` 关闭窗口。`ui.confirm` 的等待时间不计入脚本超时。
 
+### 6.18 解除文件/文件夹占用（内置预设）
+
+默认配置中的“解除占用”命令（`id: "unlock"`）适用于文件、文件夹和多选。它先查找占用并让
+用户确认，再强制结束检测到的进程：
+
+```json
+{
+  "id": "unlock",
+  "title": "解除占用",
+  "icon": "shell32.dll,47",
+  "scopes": ["file", "directory", "multiple"],
+  "action": {
+    "type": "script",
+    "mode": "background",
+    "timeoutMs": 120000,
+    "errorUi": "dialog",
+    "source": [
+      "let paths = system.selected;",
+      "if paths.is_empty() && system.hasBaseDir { paths = [system.baseDir]; }",
+      "if paths.is_empty() { throw \"没有选中文件或文件夹\"; }",
+      "let report = proc.fileLocks(paths);",
+      "if report.processes.is_empty() {",
+      "    ui.notify(\"未发现占用。\");",
+      "    return;",
+      "}",
+      "let list = \"\";",
+      "for process in report.processes {",
+      "    list += \"- \" + process.name + \"（PID \" + process.pid + \"）\\n\";",
+      "}",
+      "if !ui.confirm(\"发现 \" + report.processes.len() + \" 个进程正在占用：\\n\\n\" + list + \"\\n是否强制结束？\") { return; }",
+      "let result = proc.unlock(paths, #{ includeExplorer: true });",
+      "ui.notify(\"已结束 \" + result.terminated.len() + \" 个进程。\");"
+    ]
+  }
+}
+```
+
+要点：
+
+- 必须使用 `background` 模式：扫描大文件夹或等待进程退出可能超过 inline 的 2 秒限制。
+- `scopes` 要同时包含 `file`、`directory`、`multiple`，否则某一类右键位置不会出现命令。
+- `ui.confirm` 的等待时间不计入超时；确认框打开期间脚本超时暂停。
+- 结束 `explorer.exe`、服务进程或管理员权限进程需要显式选项或提升权限。默认预设会结束
+  资源管理器（确认框中会列出），但跳过服务与系统关键进程；被跳过的进程会出现在
+  `result.skipped` 中。
+- 文件夹按其中每个文件查询占用；`report.truncated` 表示文件数超过 `maxFiles`，
+  `report.unchecked` 表示部分文件（例如系统文件）无法读取占用信息。
+
 ---
 
 ## 7. 故障排查
@@ -1386,6 +1493,7 @@ QuickTools 放进「应用扩展」也是如此；现代菜单也不渲染 `ECF_
 | 中文输出乱码 | QuickTools 先按 UTF-8 解码进程输出，失败时使用系统 OEM 代码页；仍乱码时在命令前 `chcp 65001` 或让程序输出 UTF-8。 |
 | inline 脚本超时 | 把耗时操作移到 `background` 模式；inline 默认只有 2 秒。 |
 | 想确认脚本会做什么 | 用 `--dry-run` 运行；脚本中的写入、进程、UI 操作都会跳过并记录。 |
+| 解除占用提示“无法读取占用信息” | 目标包含受保护或无法访问的文件（如 `System32\config\SAM`、`pagefile.sys`）。检查 `unchecked` 数量；系统文件通常需要管理员权限。 |
 
 日志位置：
 

@@ -2091,6 +2091,131 @@ impl ProcApi {
             .log(&format!("已调用 Shell 动作 {verb}：{}", path.display()));
         Ok(())
     }
+
+    fn resolve_inputs(&self, value: Dynamic) -> Result<Vec<PathBuf>, String> {
+        let paths = paths_from_dynamic(&value)?;
+        Ok(paths.iter().map(|path| self.rt.resolve(path)).collect())
+    }
+
+    fn file_locks(&self, paths: Dynamic, options: Option<Map>) -> Result<Map, String> {
+        let paths = self.resolve_inputs(paths)?;
+        let options = unlock_options(options)?;
+        let report = crate::unlock::file_locks(&paths, &options)?;
+        let mut map = Map::new();
+        lock_report_into(&mut map, &report);
+        Ok(map)
+    }
+
+    fn unlock(&self, paths: Dynamic, options: Option<Map>) -> Result<Map, String> {
+        let paths = self.resolve_inputs(paths)?;
+        let options = unlock_options(options)?;
+        let result = crate::unlock::unlock(&paths, &options, self.rt.dry_run)?;
+        Ok(unlock_result_map(&result))
+    }
+}
+
+fn unlock_options(options: Option<Map>) -> Result<crate::unlock::UnlockOptions, String> {
+    let mut parsed = crate::unlock::UnlockOptions::default();
+    let Some(map) = options else {
+        return Ok(parsed);
+    };
+    parsed.include_explorer = bool_option(&map, "includeExplorer", parsed.include_explorer)?;
+    parsed.include_services = bool_option(&map, "includeServices", parsed.include_services)?;
+
+    let max_files = int_option(&map, "maxFiles", parsed.max_files as i64)?;
+    if max_files <= 0 {
+        return Err("选项 maxFiles 必须大于 0".to_string());
+    }
+    parsed.max_files = max_files as usize;
+
+    let wait_ms = int_option(&map, "waitMs", parsed.wait_ms as i64)?;
+    if wait_ms < 0 {
+        return Err("选项 waitMs 不能是负数".to_string());
+    }
+    parsed.wait_ms = (wait_ms as u64).min(10_000);
+
+    if let Some(value) = map.get("protect") {
+        if let Some(array) = value.clone().try_cast::<Array>() {
+            for entry in array {
+                let entry = stringify(&entry)
+                    .ok_or_else(|| "选项 protect 的每一项必须是字符串".to_string())?;
+                parsed.protect.push(entry);
+            }
+        } else {
+            let entry = stringify(value)
+                .ok_or_else(|| "选项 protect 必须是字符串或字符串数组".to_string())?;
+            parsed.protect.push(entry);
+        }
+    }
+    Ok(parsed)
+}
+
+fn locked_process_map(process: &crate::unlock::LockedProcess) -> Map {
+    let mut map = Map::new();
+    map.insert("pid".into(), Dynamic::from(process.pid as i64));
+    map.insert("name".into(), Dynamic::from(process.name.clone()));
+    map.insert("service".into(), Dynamic::from(process.service.clone()));
+    map.insert(
+        "appType".into(),
+        Dynamic::from(process.app_type.as_str().to_string()),
+    );
+    map.insert("restartable".into(), Dynamic::from(process.restartable));
+    map
+}
+
+fn locked_process_maps(processes: &[crate::unlock::LockedProcess]) -> Array {
+    processes
+        .iter()
+        .map(|process| Dynamic::from(locked_process_map(process)))
+        .collect()
+}
+
+fn process_note_maps(notes: &[(crate::unlock::LockedProcess, String)], key: &str) -> Array {
+    notes
+        .iter()
+        .map(|(process, note)| {
+            let mut map = locked_process_map(process);
+            map.insert(key.into(), Dynamic::from(note.clone()));
+            Dynamic::from(map)
+        })
+        .collect()
+}
+
+fn lock_report_into(map: &mut Map, report: &crate::unlock::LockReport) {
+    map.insert(
+        "processes".into(),
+        Dynamic::from(locked_process_maps(&report.processes)),
+    );
+    map.insert("files".into(), Dynamic::from(report.files as i64));
+    map.insert("truncated".into(), Dynamic::from(report.truncated));
+    map.insert("unchecked".into(), Dynamic::from(report.unchecked as i64));
+}
+
+fn unlock_result_map(result: &crate::unlock::UnlockResult) -> Map {
+    let mut map = Map::new();
+    lock_report_into(&mut map, &result.report);
+    map.insert("dryRun".into(), Dynamic::from(result.dry_run));
+    map.insert(
+        "terminated".into(),
+        Dynamic::from(locked_process_maps(&result.terminated)),
+    );
+    map.insert(
+        "skipped".into(),
+        Dynamic::from(process_note_maps(&result.skipped, "reason")),
+    );
+    map.insert(
+        "failed".into(),
+        Dynamic::from(process_note_maps(&result.failed, "error")),
+    );
+    map.insert(
+        "remaining".into(),
+        Dynamic::from(locked_process_maps(&result.remaining)),
+    );
+    map.insert(
+        "ok".into(),
+        Dynamic::from(result.remaining.is_empty() && result.failed.is_empty()),
+    );
+    map
 }
 
 fn command_line(program: &str, args: &[String]) -> String {
@@ -2331,6 +2456,30 @@ fn register_proc(engine: &mut Engine) {
         |api: &mut ProcApi, verb: &str, path: Dynamic| -> Result<(), Box<EvalAltResult>> {
             let path = path_arg(&path).map_err(eval_error)?;
             api.shell_verb(verb, &path).map_err(eval_error)
+        },
+    );
+    engine.register_fn(
+        "fileLocks",
+        |api: &mut ProcApi, paths: Dynamic| -> Result<Map, Box<EvalAltResult>> {
+            api.file_locks(paths, None).map_err(eval_error)
+        },
+    );
+    engine.register_fn(
+        "fileLocks",
+        |api: &mut ProcApi, paths: Dynamic, options: Map| -> Result<Map, Box<EvalAltResult>> {
+            api.file_locks(paths, Some(options)).map_err(eval_error)
+        },
+    );
+    engine.register_fn(
+        "unlock",
+        |api: &mut ProcApi, paths: Dynamic| -> Result<Map, Box<EvalAltResult>> {
+            api.unlock(paths, None).map_err(eval_error)
+        },
+    );
+    engine.register_fn(
+        "unlock",
+        |api: &mut ProcApi, paths: Dynamic, options: Map| -> Result<Map, Box<EvalAltResult>> {
+            api.unlock(paths, Some(options)).map_err(eval_error)
         },
     );
 }
@@ -3608,6 +3757,100 @@ mod tests {
             if result.stdout == "" { throw "empty stdout"; }
         "#;
         run_script(source, ScriptMode::Background, &base, host).expect("script succeeds");
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn proc_file_locks_and_unlock_return_maps() {
+        let base = test_base("file-locks");
+        std::fs::write(base.join("a.txt"), "x").expect("create file");
+        let host = Rc::new(MockHost {
+            renames: RefCell::new(Vec::new()),
+            copied: RefCell::new(Vec::new()),
+        });
+        let invocation = Invocation {
+            scope: Scope::Background,
+            base_dir: Some(base.clone()),
+            selected: vec![base.clone()],
+        };
+        let context = ExecutionContext::new(true, host);
+        let source = r#"
+            let report = proc.fileLocks([system.baseDir]);
+            if report.files != 1 { throw "files: " + report.files; }
+            if report.truncated { throw "unexpected truncation"; }
+            if report.unchecked != 0 { throw "unchecked: " + report.unchecked; }
+            if report.processes.len() != 0 { throw "unexpected locks"; }
+
+            let result = proc.unlock([system.baseDir], #{ includeExplorer: true, maxFiles: 16 });
+            if !result.dryRun { throw "expected dry run"; }
+            if !result.ok { throw "expected ok"; }
+            if result.terminated.len() != 0 { throw "dry run terminated"; }
+            if result.failed.len() != 0 { throw "dry run failed"; }
+            if result.remaining.len() != 0 { throw "dry run remaining"; }
+        "#;
+        run(
+            &spec(source, ScriptMode::Background, 10_000),
+            &invocation,
+            &context,
+        )
+        .expect("script succeeds");
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn unlock_rejects_invalid_options() {
+        let base = test_base("file-locks-options");
+        let host = Rc::new(MockHost {
+            renames: RefCell::new(Vec::new()),
+            copied: RefCell::new(Vec::new()),
+        });
+        let error = run_script(
+            "proc.fileLocks(system.baseDir, #{ maxFiles: 0 });",
+            ScriptMode::Background,
+            &base,
+            host,
+        )
+        .expect_err("maxFiles must be positive");
+        assert!(error.contains("maxFiles"), "{error}");
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn builtin_unlock_script_runs() {
+        let base = test_base("builtin-unlock");
+        std::fs::write(base.join("a.txt"), "x").expect("create file");
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../../../packaging/default-commands.json"))
+                .expect("built-in default config is valid JSON");
+        let source = config["commands"]
+            .as_array()
+            .expect("commands array")
+            .iter()
+            .find(|command| command["id"] == "unlock")
+            .expect("unlock command")["action"]["source"]
+            .as_array()
+            .expect("source array")
+            .iter()
+            .map(|line| line.as_str().expect("source line"))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let host = Rc::new(MockHost {
+            renames: RefCell::new(Vec::new()),
+            copied: RefCell::new(Vec::new()),
+        });
+        let invocation = Invocation {
+            scope: Scope::Background,
+            base_dir: Some(base.clone()),
+            selected: vec![base.clone()],
+        };
+        let context = ExecutionContext::new(true, host);
+        run(
+            &spec(&source, ScriptMode::Background, 10_000),
+            &invocation,
+            &context,
+        )
+        .expect("built-in unlock script should run");
         std::fs::remove_dir_all(&base).expect("cleanup");
     }
 

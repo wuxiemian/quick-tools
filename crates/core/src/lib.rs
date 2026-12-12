@@ -11,6 +11,7 @@ pub mod log;
 pub mod platform;
 pub mod script;
 pub mod template;
+pub mod unlock;
 
 pub use config::{
     config_dir, config_path, ensure_config_file, load_config, load_config_cached, Action,
